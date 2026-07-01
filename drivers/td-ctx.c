@@ -242,6 +242,14 @@ tapdisk_xenio_ctx_process_ring(struct td_blkif_queue *queue, bool final)
     blkif_request_t **reqs;
     int limit;
 
+    /*
+     * The blkif is being torn down: stop taking new requests so the drain
+     * state observed by tapdisk_xenblkif_reap() is stable.
+     */
+    if (unlikely(atomic_load(&blkif->dead))) {
+        return 0;
+    }
+
     pthread_mutex_lock(&queue->mutex);
     start = queue->n_reqs_free;
 
