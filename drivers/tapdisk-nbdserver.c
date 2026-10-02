@@ -228,6 +228,29 @@ convert_extents_to_block_descriptors (struct tapdisk_extents *extents)
     return blocks;
 }
 
+/*
+ * Map a tapdisk error (negative errno) to one of the error values the
+ * NBD protocol allows in a reply. They match the Linux errno values.
+ */
+static uint32_t
+tapdisk_nbdserver_errno(int error)
+{
+	switch (-error) {
+	case 0:
+	case EPERM:
+	case EIO:
+	case ENOMEM:
+	case EINVAL:
+	case ENOSPC:
+	case EOVERFLOW:
+	case ENOTSUP:
+	case ESHUTDOWN:
+		return -error;
+	default:
+		return EIO;
+	}
+}
+
 static int
 send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *extents)
 {
@@ -1050,7 +1073,7 @@ __tapdisk_nbdserver_request_cb(td_vbd_request_t *vreq, int error,
 	int rc = 0;
 
 	reply.magic = htonl(NBD_REPLY_MAGIC);
-	reply.error = htonl(error);
+	reply.error = htonl(tapdisk_nbdserver_errno(error));
 	memcpy(reply.handle, req->id, sizeof(reply.handle));
 
 	gettimeofday(&now, NULL);
