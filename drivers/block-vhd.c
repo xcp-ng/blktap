@@ -67,6 +67,7 @@
 #include <sys/mman.h>
 #include <limits.h>
 #include <dlfcn.h>
+#include <linux/falloc.h>
 
 #include "debug.h"
 #include "libvhd.h"
@@ -1697,13 +1698,26 @@ allocate_block(struct vhd_state *s, uint32_t blk)
 	DBG(TLOG_DBG, "blk: 0x%04x, pbwo: 0x%08"PRIx64"\n",
 	    blk, s->bat.pbw_offset);
 
-	if (lseek(s->vhd.fd, offset, SEEK_SET) == (off_t)-1) {
+	size  = vhd_sectors_to_bytes(s->spb + s->bm_secs + gap);
+
+	/*
+	 * The range must read as zeros, whatever it held before (the old
+	 * footer, a block of an earlier allocation whose BAT update failed),
+	 * for any reader of the file: FALLOC_FL_ZERO_RANGE does it without
+	 * writing the data (unwritten extents), and still reserves the space.
+	 * Writing zeros remains the fallback.
+	 */
+	if (!fallocate(s->vhd.fd, FALLOC_FL_ZERO_RANGE, offset, size))
+		count = size;
+	else if (errno != EOPNOTSUPP) {
+		err = -errno;
+		ERR(s, err, "zero range failed (offset %"PRIu64")\n", offset);
+		return err;
+	} else if (lseek(s->vhd.fd, offset, SEEK_SET) == (off_t)-1) {
 		ERR(s, -errno, "lseek failed\n");
 		return -errno;
-	}
-
-	size  = vhd_sectors_to_bytes(s->spb + s->bm_secs + gap);
-	count = write(s->vhd.fd, vhd_zeros(size), size);
+	} else
+		count = write(s->vhd.fd, vhd_zeros(size), size);
 	if (count != size) {
 		err = count < 0 ? -errno : -ENOSPC;
 		ERR(s, -errno,
