@@ -890,6 +890,8 @@ tapdisk_control_nbd_requests_in_flight(td_vbd_t *vbd)
 		pending += tapdisk_nbdserver_server_reqs_pending(vbd->nbdserver);
 	if (vbd->nbdserver_new)
 		pending += tapdisk_nbdserver_server_reqs_pending(vbd->nbdserver_new);
+	if (vbd->nbdserver_new_nohk)
+		pending += tapdisk_nbdserver_server_reqs_pending(vbd->nbdserver_new_nohk);
 	if (!pending)
 		return false;
 
@@ -931,6 +933,8 @@ tapdisk_control_close_image(struct tapdisk_ctl_conn *conn,
 		tapdisk_nbdserver_pause(vbd->nbdserver, true);
 	if (vbd->nbdserver_new)
 		tapdisk_nbdserver_pause(vbd->nbdserver_new, true);
+	if (vbd->nbdserver_new_nohk)
+		tapdisk_nbdserver_pause(vbd->nbdserver_new_nohk, true);
 
     err = 0;
     tapdisk_vbd_for_each_blkif(vbd, blkif, _blkif) {
@@ -1003,6 +1007,11 @@ tapdisk_control_close_image(struct tapdisk_ctl_conn *conn,
 	if (vbd->nbdserver) {
 		tapdisk_nbdserver_free(vbd->nbdserver);
 		vbd->nbdserver = NULL;
+	}
+	/* before the newstyle server: it uses its stats */
+	if (vbd->nbdserver_new_nohk) {
+		tapdisk_nbdserver_free(vbd->nbdserver_new_nohk);
+		vbd->nbdserver_new_nohk = NULL;
 	}
 	if (vbd->nbdserver_new) {
 		tapdisk_nbdserver_free(vbd->nbdserver_new);
