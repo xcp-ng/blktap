@@ -354,6 +354,9 @@ tapdisk_xenio_ctx_process_ring(struct td_xenblkif *blkif,
 			blkif->barrier.msg = reqs[(n_reqs - 1)];
 			blkif->barrier.io_done = false;
 			blkif->barrier.io_err = 0;
+			blkif->barrier.flush_issued = false;
+			blkif->barrier.flush_done = false;
+			blkif->barrier.flush_err = 0;
 			break;
 		}
 

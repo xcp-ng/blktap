@@ -49,6 +49,7 @@
 #include "tapdisk-server.h"
 #include "tapdisk-metrics.h"
 #include "tapdisk-vbd.h"
+#include "tapdisk-interface.h"
 #include "tapdisk-log.h"
 #include "tapdisk.h"
 #include "timeout-math.h"
@@ -446,6 +447,102 @@ out:
 static bool
 tapdisk_xenblkif_complete_request(struct td_xenblkif * const blkif,
 		struct td_xenblkif_req* req, int err, const int final,
+		bool lock);
+
+/**
+ * Completion of the flush issued for a barrier request. Records the result
+ * and re-enters tapdisk_xenblkif_complete_request() for the barrier, which
+ * now acknowledges it to the front-end.
+ */
+static void
+tapdisk_xenblkif_barrier_flush_cb(td_request_t treq, int err)
+{
+	struct td_xenblkif * const blkif = treq.cb_data;
+	bool lock;
+
+	ASSERT(blkif);
+
+	/*
+	 * Synchronous completion from inside td_queue_flush(): same thread,
+	 * blkif mutex already held by tapdisk_xenblkif_barrier_flush().
+	 */
+	lock = !(blkif->barrier.flush_inline &&
+			pthread_equal(pthread_self(), blkif->barrier.flush_issuer));
+
+	if (lock)
+		pthread_mutex_lock(&blkif->mutex);
+
+	ASSERT(blkif->barrier.msg);
+	ASSERT(blkif->barrier.flush_issued && !blkif->barrier.flush_done);
+
+	blkif->barrier.flush_done = true;
+	blkif->barrier.flush_err = err < 0 ? -err : err;
+	if (unlikely(blkif->barrier.flush_err)) {
+		RING_ERR(blkif, "barrier flush failed: %s\n",
+				strerror(blkif->barrier.flush_err));
+		if (likely(!blkif->dead)) {
+			blkif->stats.errors.img++;
+			blkif->vbd_stats.stats->io_errors++;
+		}
+	}
+
+	if (!lock)
+		return; /* the issuer completes the barrier on return */
+
+	pthread_mutex_unlock(&blkif->mutex);
+
+	tapdisk_xenblkif_complete_request(blkif,
+			msg_to_tapreq(blkif->barrier.msg), 0, 1, true);
+	tapdisk_vbd_kick(blkif->vbd, true);
+}
+
+/**
+ * Issues the flush that makes a barrier durable. Called with blkif->mutex
+ * held, once every preceding write and the barrier's own write (if any)
+ * have completed. If the leaf driver cannot flush, the barrier keeps its
+ * previous ordering-only semantics: failing it instead would make the
+ * guest disable flushes entirely (see xen-blkfront's run-time fallback).
+ */
+static void
+tapdisk_xenblkif_barrier_flush(struct td_xenblkif * const blkif)
+{
+	td_image_t *leaf;
+	td_request_t treq;
+
+	ASSERT(blkif);
+	ASSERT(blkif->barrier.msg);
+	ASSERT(!blkif->barrier.flush_issued);
+
+	blkif->barrier.flush_issued = true;
+	blkif->barrier.flush_done = false;
+	blkif->barrier.flush_err = 0;
+
+	leaf = tapdisk_vbd_leaf_image(blkif->vbd);
+	if (unlikely(!leaf || !td_image_supports_flush(leaf))) {
+		static bool warned;
+		if (!warned) {
+			RING_ERR(blkif, "leaf driver cannot flush: barriers "
+					"provide ordering only\n");
+			warned = true;
+		}
+		blkif->barrier.flush_done = true;
+		return;
+	}
+
+	memset(&treq, 0, sizeof(treq));
+	treq.image   = leaf;
+	treq.cb      = tapdisk_xenblkif_barrier_flush_cb;
+	treq.cb_data = blkif;
+
+	blkif->barrier.flush_issuer = pthread_self();
+	blkif->barrier.flush_inline = true;
+	td_queue_flush(leaf, treq);
+	blkif->barrier.flush_inline = false;
+}
+
+static bool
+tapdisk_xenblkif_complete_request(struct td_xenblkif * const blkif,
+		struct td_xenblkif_req* req, int err, const int final,
 		bool lock)
 {
 	int _err;
@@ -483,6 +580,23 @@ tapdisk_xenblkif_complete_request(struct td_xenblkif * const blkif,
 		}
 		if (!tapdisk_xenblkif_barrier_should_complete(blkif))
 			goto out;
+
+		/*
+		 * Every write before the barrier, and the barrier's own write
+		 * (if any), has completed. The front-end treats a barrier as
+		 * FLUSH+FUA (see xen-blkfront), so before acknowledging it make
+		 * those writes durable, including driver metadata such as the
+		 * qcow2 L2/refcount caches. The flush completion re-enters here.
+		 */
+		if (!blkif->barrier.flush_done) {
+			if (!blkif->barrier.flush_issued)
+				tapdisk_xenblkif_barrier_flush(blkif);
+			if (!blkif->barrier.flush_done)
+				goto out;
+		}
+		if (!err)
+			err = blkif->barrier.io_err ?
+				blkif->barrier.io_err : blkif->barrier.flush_err;
 	}
 
 	if (likely(!blkif->dead)) {

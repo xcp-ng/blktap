@@ -193,6 +193,25 @@ struct td_xenblkif {
 		 * I/O error code for the write I/O part of a barrier request (if any).
 		 */
 		int io_err;
+
+		/**
+		 * A barrier must not be acknowledged until every preceding write,
+		 * and the barrier's own write (if any), is on stable storage. Once
+		 * all of them have completed we issue one flush to the leaf image
+		 * and only acknowledge the barrier when that flush completes.
+		 */
+		bool flush_issued;
+		bool flush_done;
+		int flush_err;
+
+		/**
+		 * The flush is issued with the blkif mutex held. If the driver
+		 * completes it synchronously (e.g. it cannot allocate a request),
+		 * the completion callback runs on this same thread, under the
+		 * same lock, and must not try to take it again.
+		 */
+		bool flush_inline;
+		pthread_t flush_issuer;
 	} barrier;
 
 	event_id_t chkrng_event;

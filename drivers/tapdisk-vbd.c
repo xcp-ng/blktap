@@ -167,6 +167,12 @@ tapdisk_vbd_first_image(td_vbd_t *vbd)
 	return image;
 }
 
+td_image_t *
+tapdisk_vbd_leaf_image(td_vbd_t *vbd)
+{
+	return tapdisk_vbd_first_image(vbd);
+}
+
 static inline td_image_t *
 tapdisk_vbd_first_non_log_image(td_vbd_t *vbd)
 {
