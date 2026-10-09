@@ -152,6 +152,7 @@ struct td_vbd_handle {
 
 	struct td_nbdserver        *nbdserver;
 	struct td_nbdserver        *nbdserver_new;
+	struct td_nbdserver        *nbdserver_new_nohk;
 
 	/**
 	 * We keep a copy of the disk info because we might receive a disk info

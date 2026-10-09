@@ -996,6 +996,7 @@ tapdisk_nbdserver_alloc_client(td_nbdserver_t *server)
 	client->paused = 0;
 	client->dead = false;
 	client->structured_reply = false;
+	client->handoff_fd = -1;
 
 	/* the negotiation of its style sets its first state */
 	client->conn_state = NBD_CONN_STATE_CONNECTED;
@@ -1032,6 +1033,8 @@ tapdisk_nbdserver_free_client(td_nbdserver_client_t *client)
 	if (likely(!tapdisk_nbdserver_reqs_pending(client))) {
 		list_del(&client->clientlist);
 		tapdisk_nbdserver_reqs_free(client);
+		if (client->handoff_fd >= 0)
+			close(client->handoff_fd);
 		pthread_mutex_destroy(&client->mutex);
 		free(client);
 	} else
@@ -1524,7 +1527,7 @@ tapdisk_nbdserver_old_protocol_handshake(td_nbdserver_client_t *client)
  * then waits for the client with its event.
  */
 static void
-tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd,
+tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd, int conn_fd,
 			       nbd_protocol_style_t style)
 {
 	td_nbdserver_client_t *client;
@@ -1539,11 +1542,14 @@ tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd,
 	client = tapdisk_nbdserver_alloc_client(server);
 	if (client == NULL) {
 		ERR("Error allocating client");
+		if (conn_fd >= 0)
+			close(conn_fd);
 		close(new_fd);
 		return;
 	}
 	INFO("Got an allocated client at %p", client);
 	client->client_fd = new_fd;
+	client->handoff_fd = conn_fd;
 
 	switch (style) {
 	case TAPDISK_NBD_PROTOCOL_OLD:
@@ -1552,6 +1558,19 @@ tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd,
 	case TAPDISK_NBD_PROTOCOL_NEW:
 		rc = tapdisk_nbdserver_new_protocol_handshake(client, new_fd);
 		break;
+	case TAPDISK_NBD_PROTOCOL_NEW_NOHK:
+	{
+		struct nbd_export_name_option_reply reply;
+
+		bzero(&reply, sizeof(reply));
+		reply.exportsize = htobe64(NBD_EXPORTSIZE(server));
+		reply.eflags = htobe16(NBD_FLAGS);
+
+		rc = hs_send(client, &reply, sizeof(reply));
+		if (rc == 0)
+			client->conn_state = NBD_CONN_STATE_BLOCK_REQ_RECV;
+		break;
+	}
 	}
 	if (rc < 0) {
 		ERR("Error handshaking new client connection");
@@ -1747,7 +1766,7 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		tapdisk_nbdserver_free_client(client);
 		pthread_mutex_unlock(&server->mutex);
 		INFO("About to send initial connection message");
-		tapdisk_nbdserver_newclient_fd(server, fd, server->style);
+		tapdisk_nbdserver_newclient_fd(server, fd, -1, server->style);
 		INFO("Sent initial connection message");
 		return;
 	case TAPDISK_NBD_CMD_BLOCK_STATUS:
@@ -1814,7 +1833,7 @@ fail:
 }
 
 static void
-tapdisk_nbdserver_fdreceiver_cb(int fd, char *msg, void *data)
+tapdisk_nbdserver_fdreceiver_cb(int fd, int conn_fd, char *msg, void *data)
 {
 	td_nbdserver_t *server = data;
 
@@ -1824,7 +1843,16 @@ tapdisk_nbdserver_fdreceiver_cb(int fd, char *msg, void *data)
 
 	INFO("Received fd %d with msg: %s", fd, msg);
 
-	tapdisk_nbdserver_newclient_fd(server, fd, server->style);
+	/*
+	 * Only the sender of a client of the server without handshake (xapi-nbd) waits for
+	 * the connection it passed the fd on to be closed, at the end of the session
+	 */
+	if (server->style != TAPDISK_NBD_PROTOCOL_NEW_NOHK) {
+		close(conn_fd);
+		conn_fd = -1;
+	}
+
+	tapdisk_nbdserver_newclient_fd(server, fd, conn_fd, server->style);
 }
 
 #ifdef NBDSERVER_INET_SUPPORT
@@ -1866,7 +1894,7 @@ tapdisk_nbdserver_newclient(event_id_t id, char mode, void *data)
 
 	INFO("server: got connection from %s\n", s);
 
-	tapdisk_nbdserver_newclient_fd(server, new_fd, server->style);
+	tapdisk_nbdserver_newclient_fd(server, new_fd, -1, server->style);
 }
 
 #endif // NBDSERVER_INET_SUPPORT
@@ -1893,7 +1921,7 @@ tapdisk_nbdserver_newclient_unix(event_id_t id, char mode, void *data)
 	INFO("server: got connection fd = %d\n", new_fd);
 
 	/* the unix socket speaks newstyle, whatever the style of the server */
-	tapdisk_nbdserver_newclient_fd(server, new_fd, TAPDISK_NBD_PROTOCOL_NEW);
+	tapdisk_nbdserver_newclient_fd(server, new_fd, -1, TAPDISK_NBD_PROTOCOL_NEW);
 }
 
 td_nbdserver_t *
@@ -1935,13 +1963,23 @@ tapdisk_nbdserver_alloc(td_vbd_t *vbd, td_disk_info_t info, nbd_protocol_style_t
 				goto fail;
 			}
 			break;
+		case TAPDISK_NBD_PROTOCOL_NEW_NOHK:
+			/* the stats of the newstyle server: see tapdisk_vbd_start_nbdservers() */
+			break;
+		default:
+			BUG();
+			break;
 	}
 
-	path = (style == TAPDISK_NBD_PROTOCOL_OLD) ?
-		TAPDISK_NBDSERVER_OLD_LISTEN_SOCK_PATH : TAPDISK_NBDSERVER_NEW_LISTEN_SOCK_PATH;
+	const char* sock_listen_paths[] = {
+		[TAPDISK_NBD_PROTOCOL_OLD]      = TAPDISK_NBDSERVER_OLD_LISTEN_SOCK_PATH,
+		[TAPDISK_NBD_PROTOCOL_NEW]      = TAPDISK_NBDSERVER_NEW_LISTEN_SOCK_PATH,
+		[TAPDISK_NBD_PROTOCOL_NEW_NOHK] = TAPDISK_NBDSERVER_NEW_NOHK_LISTEN_SOCK_PATH
+	};
+	path = sock_listen_paths[style];
 	if (snprintf(fdreceiver_path, TAPDISK_NBDSERVER_MAX_PATH_LEN,
 			"%s%d.%d",
-			path,
+			sock_listen_paths[style],
 			getpid(),
 			vbd->uuid) < 0) {
 		ERR("Failed to snprintf fdreceiver_path");
@@ -1954,8 +1992,15 @@ tapdisk_nbdserver_alloc(td_vbd_t *vbd, td_disk_info_t info, nbd_protocol_style_t
 		goto fail;
 	}
 
-	path = (style == TAPDISK_NBD_PROTOCOL_OLD) ?
-		TAPDISK_NBDSERVER_OLD_SOCK_PATH : TAPDISK_NBDSERVER_NEW_SOCK_PATH;
+	const char* sock_paths[] = {
+		[TAPDISK_NBD_PROTOCOL_OLD]      = TAPDISK_NBDSERVER_OLD_SOCK_PATH,
+		[TAPDISK_NBD_PROTOCOL_NEW]      = TAPDISK_NBDSERVER_NEW_SOCK_PATH,
+		[TAPDISK_NBD_PROTOCOL_NEW_NOHK] = NULL /* no NBD socket: a client connecting
+		                                          directly can't have negotiated */
+	};
+	path = sock_paths[style];
+	if (!path)
+		return server;
 	if (snprintf(server->sockpath, TAPDISK_NBDSERVER_MAX_PATH_LEN,
 			"%s%d.%d",
 			path,
@@ -2295,8 +2340,7 @@ tapdisk_nbdserver_free(td_nbdserver_t *server)
 		server->unix_listening_fd = -1;
 	}
 
-	err = unlink(server->sockpath);
-	if (err)
+	if (server->sockpath[0] && unlink(server->sockpath))
 		ERR("failed to remove UNIX domain socket %s: %s\n", server->sockpath,
 				strerror(errno));
 	err = td_metrics_nbd_stop(&server->nbd_stats);
