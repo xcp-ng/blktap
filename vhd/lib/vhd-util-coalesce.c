@@ -44,6 +44,13 @@
 #include "canonpath.h"
 
 /*
+ * A new parent block holding up to this many runs of the child is zeroed
+ * with vhd_zero_range() before writing the runs; above, writing the whole
+ * block with its holes zeroed in a single write is cheaper.
+ */
+#define COALESCE_ZERO_MAX_RUNS 16
+
+/*
  * Coalescing state, set up once and reused for every block.
  *
  * Writing to a dynamic parent through vhd_io_write() costs, for every
@@ -75,6 +82,8 @@ struct coalesce_ctx {
 	char          *buf;
 	char          *bitmap;
 	char          *data;
+
+	uint32_t       nruns;       /* runs of set sectors in the child block */
 
 	int            allocated;
 	int            batmap_dirty;
@@ -282,7 +291,8 @@ coalesce_read_child(struct coalesce_ctx *c, uint64_t block,
 		       c->bm_bytes - (vhd->spb >> 3));
 	}
 
-	count = 0;
+	count    = 0;
+	c->nruns = 0;
 	start = bitmap_next_run(c->child_map, vhd->spb, 0, &len);
 	if (start == vhd->spb)
 		return 0;
@@ -292,6 +302,7 @@ coalesce_read_child(struct coalesce_ctx *c, uint64_t block,
 		if (i == vhd->spb)
 			break;
 		count += len;
+		c->nruns++;
 		end    = i + len;
 	}
 
@@ -418,8 +429,20 @@ coalesce_alloc_parent_block(struct coalesce_ctx *c, uint64_t block)
 	memcpy(c->bitmap, c->child_map, c->bm_bytes);
 	start = c->bitmap - vhd_sectors_to_bytes(gap);
 
-	if (c->sparse && !bitmap_full(c->child_map, parent->spb)) {
-		/* leave the unwritten sectors unallocated in the file */
+	if (!bitmap_full(c->child_map, parent->spb) &&
+	    (c->sparse || c->nruns <= COALESCE_ZERO_MAX_RUNS)) {
+		/*
+		 * With sparse writes, leave the unwritten sectors unallocated
+		 * in the file, otherwise zero them without writing them.
+		 */
+		if (!c->sparse) {
+			err = vhd_zero_range(parent, off,
+					     vhd_sectors_to_bytes(gap + parent->bm_secs +
+								  parent->spb));
+			if (err)
+				return err;
+		}
+
 		err = vhd_pwrite(parent, start,
 				 vhd_sectors_to_bytes(gap + parent->bm_secs), off);
 		if (err)
