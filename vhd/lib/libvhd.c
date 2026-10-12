@@ -3702,6 +3702,45 @@ __vhd_io_fixed_write(vhd_context_t *ctx,
 	return vhd_write(ctx, buf, vhd_sectors_to_bytes(secs));
 }
 
+/*
+ * Write to disk only the BAT sector holding the entry of @block,
+ * instead of rewriting the whole table.
+ */
+static int
+vhd_write_bat_entry(vhd_context_t *ctx, uint32_t block)
+{
+	int i, err;
+	off64_t off;
+	uint32_t first, *buf;
+	const uint32_t per_sec = VHD_SECTOR_SIZE / sizeof(uint32_t);
+
+	if (!vhd_type_dynamic(ctx))
+		return -EINVAL;
+
+	err = vhd_validate_bat(&ctx->bat);
+	if (err)
+		return err;
+
+	if (block >= ctx->bat.entries)
+		return -ERANGE;
+
+	err = posix_memalign((void **)&buf, VHD_SECTOR_SIZE, VHD_SECTOR_SIZE);
+	if (err)
+		return -err;
+
+	/* the in-memory BAT is allocated padded to a full sector */
+	first = block - (block % per_sec);
+	memcpy(buf, ctx->bat.bat + first, VHD_SECTOR_SIZE);
+	for (i = 0; i < per_sec && first + i < ctx->bat.entries; i++)
+		BE32_OUT(&buf[i]);
+
+	off = ctx->header.table_offset + vhd_sectors_to_bytes(first / per_sec);
+	err = vhd_pwrite(ctx, buf, VHD_SECTOR_SIZE, off);
+	free(buf);
+
+	return err;
+}
+
 static int
 __vhd_io_allocate_block(vhd_context_t *ctx, uint32_t block, bool zero)
 {
@@ -3757,7 +3796,7 @@ __vhd_io_allocate_block(vhd_context_t *ctx, uint32_t block, bool zero)
 	}
 
 	ctx->bat.bat[block] = max;
-	err = vhd_write_bat(ctx, &ctx->bat);
+	err = vhd_write_bat_entry(ctx, block);
 	if (err)
 		goto out;
 
