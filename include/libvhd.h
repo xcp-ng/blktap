@@ -306,11 +306,15 @@ off64_t vhd_position(vhd_context_t *);
 int vhd_seek(vhd_context_t *, off64_t, int);
 int vhd_read(vhd_context_t *, void *, size_t);
 int vhd_write(vhd_context_t *, void *, size_t);
+int vhd_pread(vhd_context_t *, void *, size_t, off64_t);
+int vhd_pwrite(vhd_context_t *, void *, size_t, off64_t);
 
 int vhd_offset(vhd_context_t *, uint32_t, uint32_t *);
 
 int vhd_end_of_headers(vhd_context_t *ctx, off64_t *off);
 int vhd_end_of_data(vhd_context_t *ctx, off64_t *off);
+int vhd_footer_offset_at_eof(vhd_context_t *ctx, off64_t *off);
+int vhd_zero_range(vhd_context_t *ctx, off64_t off, size_t size);
 int vhd_batmap_header_offset(vhd_context_t *ctx, off64_t *off);
 
 int vhd_get_header(vhd_context_t *);
@@ -371,6 +375,7 @@ int vhd_write_footer_at(vhd_context_t *, vhd_footer_t *, off64_t);
 int vhd_write_header(vhd_context_t *, vhd_header_t *);
 int vhd_write_header_at(vhd_context_t *, vhd_header_t *, off64_t);
 int vhd_write_bat(vhd_context_t *, vhd_bat_t *);
+int vhd_write_bat_entry(vhd_context_t *, uint32_t block);
 int vhd_write_batmap(vhd_context_t *, vhd_batmap_t *);
 int vhd_write_bitmap(vhd_context_t *, uint32_t block, char *bitmap);
 int vhd_write_block(vhd_context_t *, uint32_t block, char *data);

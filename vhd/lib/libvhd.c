@@ -1985,7 +1985,7 @@ out:
 	return err;
 }
 
-static int
+int
 vhd_footer_offset_at_eof(vhd_context_t *ctx, off64_t *off)
 {
 	int err;
@@ -2613,7 +2613,7 @@ vhd_write(vhd_context_t *ctx, void *buf, size_t size)
 	return (errno ? -errno : -EIO);
 }
 
-static int
+int
 vhd_pread(vhd_context_t *ctx, void *buf, size_t size, off64_t offset)
 {
 	ssize_t ret;
@@ -2630,7 +2630,7 @@ vhd_pread(vhd_context_t *ctx, void *buf, size_t size, off64_t offset)
 	return (errno ? -errno : -EIO);
 }
 
-static int
+int
 vhd_pwrite(vhd_context_t *ctx, void *buf, size_t size, off64_t offset)
 {
 	ssize_t ret;
@@ -3724,7 +3724,7 @@ __vhd_io_fixed_write(vhd_context_t *ctx,
  * Write to disk only the BAT sector holding the entry of @block,
  * instead of rewriting the whole table.
  */
-static int
+int
 vhd_write_bat_entry(vhd_context_t *ctx, uint32_t block)
 {
 	int i, err;
@@ -3767,7 +3767,7 @@ vhd_write_bat_entry(vhd_context_t *ctx, uint32_t block)
  * into a write zeroes command when the device supports it. Writing zeros
  * remains the fallback.
  */
-static int
+int
 vhd_zero_range(vhd_context_t *ctx, off64_t off, size_t size)
 {
 	int err, mode;
