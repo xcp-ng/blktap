@@ -69,6 +69,7 @@ struct command commands[] = {
 	{ .name = "revert",      .func = vhd_util_revert        },
 	{ .name = "key",         .func = vhd_util_key           },
 	{ .name = "copy",        .func = vhd_util_copy          },
+	{ .name = "batmap",      .func = vhd_util_batmap        },
 };
 
 #define print_commands()					\

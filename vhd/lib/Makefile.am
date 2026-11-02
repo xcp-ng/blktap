@@ -16,6 +16,7 @@ lib_LTLIBRARIES += $(MAYBE_libvhdio_la)
 libvhd_la_SOURCES  = libvhd.c
 libvhd_la_SOURCES += libvhd-journal.c
 libvhd_la_SOURCES += libvhd-index.c
+libvhd_la_SOURCES += vhd-util-batmap.c
 libvhd_la_SOURCES += vhd-util-coalesce.c
 libvhd_la_SOURCES += vhd-util-copy.c
 libvhd_la_SOURCES += vhd-util-create.c
