@@ -54,6 +54,9 @@
 /* Child blocks read ahead while the parent is being written */
 #define COALESCE_SLOTS 4
 
+/* New parent blocks whose BAT entries are written together */
+#define COALESCE_BAT_BATCH 64
+
 /* A child block, as read by the reader thread */
 struct coalesce_slot {
 	uint64_t       block;
@@ -76,11 +79,19 @@ struct coalesce_slot {
  * scan to find the end of data and a footer rewrite, plus a full BAT
  * (and batmap) rewrite whenever a block gets allocated or filled.
  * Instead, a dynamic parent with the same block size as the child is
- * updated here one block at a time: the end of data is cached, only
- * the modified BAT sector is written and the batmap is flushed once at
- * the end. A crash midway leaves the parent consistent: data and
- * bitmaps reach the disk before the BAT entry pointing to them, and a
- * batmap bit left unset only costs a bitmap lookup.
+ * updated here one block at a time: the end of data is cached, the
+ * BAT entries of new blocks are written in batches and the batmap is
+ * flushed once at the end. A crash midway leaves the parent consistent:
+ * data and bitmaps are synced to the disk before the BAT entries
+ * pointing to them, and a batmap bit left unset only costs a bitmap
+ * lookup. New blocks whose BAT entries did not make it are lost space
+ * past the end of data, reused by the next allocation.
+ *
+ * Writing a BAT sector right after each new block sends the disk head
+ * back to the start of the parent for a sub-page write, about as costly
+ * as the 2 MiB block itself on a hard drive: the modified BAT sectors
+ * are written instead every COALESCE_BAT_BATCH new blocks, as a single
+ * span after a single fdatasync().
  *
  * A reader thread reads the child blocks ahead into a ring of slots,
  * so that reading the child and writing the parent overlap. It only
@@ -114,6 +125,11 @@ struct coalesce_ctx {
 
 	int            allocated;
 	int            batmap_dirty;
+
+	/* new parent blocks whose BAT entries are not written yet */
+	uint32_t       bat_pending;
+	uint32_t       bat_first;
+	uint32_t       bat_last;
 };
 
 static int
@@ -327,9 +343,33 @@ fail:
  * Write back the parent metadata left pending by the per-block merge.
  */
 static int
+coalesce_flush_bat(struct coalesce_ctx *c)
+{
+	int err;
+
+	if (!c->bat_pending)
+		return 0;
+
+	/* data and bitmaps first */
+	if (fdatasync(c->parent->fd))
+		return -errno;
+
+	err = vhd_write_bat_range(c->parent, c->bat_first, c->bat_last);
+	if (err)
+		return err;
+
+	c->bat_pending = 0;
+	return 0;
+}
+
+static int
 coalesce_ctx_flush(struct coalesce_ctx *c)
 {
 	int err;
+
+	err = coalesce_flush_bat(c);
+	if (err)
+		return err;
 
 	if (c->batmap_dirty) {
 		err = vhd_write_batmap(c->parent, &c->parent->batmap);
@@ -561,9 +601,15 @@ coalesce_alloc_parent_block(struct coalesce_ctx *c, struct coalesce_slot *s)
 	c->parent_eod  = vhd_sectors_to_bytes(max + parent->bm_secs + parent->spb);
 
 	parent->bat.bat[s->block] = max;
-	err = vhd_write_bat_entry(parent, s->block);
-	if (err)
-		return err;
+	if (!c->bat_pending || s->block < c->bat_first)
+		c->bat_first = s->block;
+	if (!c->bat_pending || s->block > c->bat_last)
+		c->bat_last = s->block;
+	if (++c->bat_pending >= COALESCE_BAT_BATCH) {
+		err = coalesce_flush_bat(c);
+		if (err)
+			return err;
+	}
 
 	if (vhd_has_batmap(parent) && bitmap_full(s->bitmap, parent->spb)) {
 		vhd_batmap_set(parent, &parent->batmap, s->block);

@@ -3721,15 +3721,16 @@ __vhd_io_fixed_write(vhd_context_t *ctx,
 }
 
 /*
- * Write to disk only the BAT sector holding the entry of @block,
- * instead of rewriting the whole table.
+ * Write to disk only the BAT sectors holding the entries of the blocks
+ * from @first to @last included, instead of rewriting the whole table.
  */
 int
-vhd_write_bat_entry(vhd_context_t *ctx, uint32_t block)
+vhd_write_bat_range(vhd_context_t *ctx, uint32_t first, uint32_t last)
 {
-	int i, err;
+	int err;
 	off64_t off;
-	uint32_t first, *buf;
+	size_t size;
+	uint32_t i, n, *buf;
 	const uint32_t per_sec = VHD_SECTOR_SIZE / sizeof(uint32_t);
 
 	if (!vhd_type_dynamic(ctx))
@@ -3739,24 +3740,37 @@ vhd_write_bat_entry(vhd_context_t *ctx, uint32_t block)
 	if (err)
 		return err;
 
-	if (block >= ctx->bat.entries)
+	if (first > last || last >= ctx->bat.entries)
 		return -ERANGE;
 
-	err = posix_memalign((void **)&buf, VHD_SECTOR_SIZE, VHD_SECTOR_SIZE);
+	/* the in-memory BAT is allocated padded to a full sector */
+	first -= first % per_sec;
+	n      = last / per_sec - first / per_sec + 1;
+	size   = vhd_sectors_to_bytes(n);
+
+	err = posix_memalign((void **)&buf, VHD_SECTOR_SIZE, size);
 	if (err)
 		return -err;
 
-	/* the in-memory BAT is allocated padded to a full sector */
-	first = block - (block % per_sec);
-	memcpy(buf, ctx->bat.bat + first, VHD_SECTOR_SIZE);
-	for (i = 0; i < per_sec && first + i < ctx->bat.entries; i++)
+	memcpy(buf, ctx->bat.bat + first, size);
+	for (i = 0; i < n * per_sec && first + i < ctx->bat.entries; i++)
 		BE32_OUT(&buf[i]);
 
 	off = ctx->header.table_offset + vhd_sectors_to_bytes(first / per_sec);
-	err = vhd_pwrite(ctx, buf, VHD_SECTOR_SIZE, off);
+	err = vhd_pwrite(ctx, buf, size, off);
 	free(buf);
 
 	return err;
+}
+
+/*
+ * Write to disk only the BAT sector holding the entry of @block,
+ * instead of rewriting the whole table.
+ */
+int
+vhd_write_bat_entry(vhd_context_t *ctx, uint32_t block)
+{
+	return vhd_write_bat_range(ctx, block, block);
 }
 
 /*
