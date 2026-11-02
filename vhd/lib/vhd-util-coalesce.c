@@ -47,7 +47,10 @@
 /*
  * A new parent block holding up to this many runs of the child is zeroed
  * with vhd_zero_range() before writing the runs; above, writing the whole
- * block with its holes zeroed in a single write is cheaper.
+ * block with its holes zeroed in a single write is cheaper. So it is when
+ * zeroing a range means writing zeros: a file system without
+ * FALLOC_FL_ZERO_RANGE, or a block device without write zeroes, for which
+ * the kernel writes zero pages.
  */
 #define COALESCE_ZERO_MAX_RUNS 16
 
@@ -103,6 +106,7 @@ struct coalesce_ctx {
 	int            parent_fd;   /* raw parent */
 	int            sparse;
 	int            fast;        /* per-block merge into dynamic parent */
+	int            zero_range;  /* zeroing a range does not write it */
 
 	off64_t        child_end;   /* child footer offset */
 	off64_t        parent_eod;  /* parent end of data, cached */
@@ -263,6 +267,7 @@ coalesce_ctx_init(struct coalesce_ctx *c, vhd_context_t *child,
 	c->parent    = parent;
 	c->parent_fd = parent_fd;
 	c->sparse    = sparse;
+	c->zero_range = 1;
 
 	err = vhd_footer_offset_at_eof(child, &c->child_end);
 	if (err)
@@ -524,7 +529,7 @@ coalesce_write_run_block(struct coalesce_ctx *c, char *buf,
 static int
 coalesce_alloc_parent_block(struct coalesce_ctx *c, struct coalesce_slot *s)
 {
-	int err;
+	int err, runs;
 	off64_t off;
 	char *start;
 	size_t size;
@@ -551,20 +556,28 @@ coalesce_alloc_parent_block(struct coalesce_ctx *c, struct coalesce_slot *s)
 	memcpy(s->bitmap, s->map, c->bm_bytes);
 	start = s->bitmap - vhd_sectors_to_bytes(gap);
 
-	if (!bitmap_full(s->map, parent->spb) &&
-	    (c->sparse || s->nruns <= COALESCE_ZERO_MAX_RUNS)) {
-		/*
-		 * With sparse writes, leave the unwritten sectors unallocated
-		 * in the file, otherwise zero them without writing them.
-		 */
-		if (!c->sparse) {
-			err = vhd_zero_range(parent, off,
-					     vhd_sectors_to_bytes(gap + parent->bm_secs +
-								  parent->spb));
-			if (err)
-				return err;
-		}
+	/*
+	 * With sparse writes, leave the unwritten sectors unallocated in
+	 * the file, otherwise zero them without writing them if possible.
+	 */
+	runs = (!bitmap_full(s->map, parent->spb) &&
+		(c->sparse ||
+		 (c->zero_range && s->nruns <= COALESCE_ZERO_MAX_RUNS)));
 
+	if (runs && !c->sparse) {
+		err = vhd_zero_range(parent, off,
+				     vhd_sectors_to_bytes(gap + parent->bm_secs +
+							  parent->spb),
+				     false);
+		if (err == -EOPNOTSUPP) {
+			/* the zeros would be written: write them with the data */
+			c->zero_range = 0;
+			runs = 0;
+		} else if (err)
+			return err;
+	}
+
+	if (runs) {
 		err = vhd_pwrite(parent, start,
 				 vhd_sectors_to_bytes(gap + parent->bm_secs), off);
 		if (err)

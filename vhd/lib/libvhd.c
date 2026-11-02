@@ -3774,22 +3774,66 @@ vhd_write_bat_entry(vhd_context_t *ctx, uint32_t block)
 }
 
 /*
+ * Whether the block device behind @fd zeroes ranges itself (write
+ * zeroes or write same). Otherwise, the kernel turns FALLOC_FL_ZERO_RANGE
+ * into writes of zero pages.
+ */
+static bool
+vhd_blkdev_writes_zeroes(int fd)
+{
+	FILE *f;
+	struct stat st;
+	char path[PATH_MAX];
+	unsigned long long max;
+	static const char *const queues[] = { "queue", "../queue" };
+	unsigned int i;
+
+	if (fstat(fd, &st) || !S_ISBLK(st.st_mode))
+		return false;
+
+	/* a partition has no queue of its own */
+	for (i = 0; i < sizeof(queues) / sizeof(queues[0]); i++) {
+		snprintf(path, sizeof(path),
+			 "/sys/dev/block/%u:%u/%s/write_zeroes_max_bytes",
+			 major(st.st_rdev), minor(st.st_rdev), queues[i]);
+
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+
+		if (fscanf(f, "%llu", &max) != 1)
+			max = 0;
+		fclose(f);
+
+		return max != 0;
+	}
+
+	return false;
+}
+
+/*
  * Make a range read as zeros, whatever it held before (the old footer, a
  * block of an earlier allocation whose BAT update failed). On files,
  * FALLOC_FL_ZERO_RANGE does it without writing the data (unwritten
  * extents) and still reserves the space; on block devices it is turned
  * into a write zeroes command when the device supports it. Writing zeros
- * remains the fallback.
+ * remains the fallback, by the kernel on block devices.
+ *
+ * Without @fallback, return -EOPNOTSUPP instead of writing zeros, so that
+ * the caller can write the range with its data instead.
  */
 int
-vhd_zero_range(vhd_context_t *ctx, off64_t off, size_t size)
+vhd_zero_range(vhd_context_t *ctx, off64_t off, size_t size, bool fallback)
 {
 	int err, mode;
 	char *buf;
 
 	mode = FALLOC_FL_ZERO_RANGE;
-	if (ctx->is_block)
+	if (ctx->is_block) {
 		mode |= FALLOC_FL_KEEP_SIZE;
+		if (!fallback && !vhd_blkdev_writes_zeroes(ctx->fd))
+			return -EOPNOTSUPP;
+	}
 
 	if (!fallocate(ctx->fd, mode, off, size))
 		return 0;
@@ -3800,6 +3844,9 @@ vhd_zero_range(vhd_context_t *ctx, off64_t off, size_t size)
 		       ctx->file, size, off, err);
 		return err;
 	}
+
+	if (!fallback)
+		return -EOPNOTSUPP;
 
 	buf = mmap(0, size, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	if (buf == MAP_FAILED)
@@ -3852,7 +3899,7 @@ __vhd_io_allocate_block(vhd_context_t *ctx, uint32_t block, bool zero)
 
 	/* Fill the block with zeros if requested to do so */
 	if (zero) {
-		err = vhd_zero_range(ctx, off, vhd_sectors_to_bytes(secs));
+		err = vhd_zero_range(ctx, off, vhd_sectors_to_bytes(secs), true);
 		if (err)
 			goto out;
 	}

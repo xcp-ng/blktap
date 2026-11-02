@@ -314,7 +314,7 @@ int vhd_offset(vhd_context_t *, uint32_t, uint32_t *);
 int vhd_end_of_headers(vhd_context_t *ctx, off64_t *off);
 int vhd_end_of_data(vhd_context_t *ctx, off64_t *off);
 int vhd_footer_offset_at_eof(vhd_context_t *ctx, off64_t *off);
-int vhd_zero_range(vhd_context_t *ctx, off64_t off, size_t size);
+int vhd_zero_range(vhd_context_t *ctx, off64_t off, size_t size, bool fallback);
 int vhd_batmap_header_offset(vhd_context_t *ctx, off64_t *off);
 
 int vhd_get_header(vhd_context_t *);
