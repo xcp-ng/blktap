@@ -311,9 +311,9 @@ tapdisk_xenblkif_disconnect(const domid_t domid, const int devid)
                 tapdisk_xenio_ctx_unbind_queue(queue->ctx, queue);
             }
 
-            if (!blkif->dead) {
+            if (!atomic_load(&blkif->dead)) {
                 list_move(&blkif->entry, &blkif->vbd->dead_rings);
-                blkif->dead = true;
+                atomic_store(&blkif->dead, true);
 
                 err = td_metrics_vbd_stop(&blkif->vbd_stats);
                 if (unlikely(err))
@@ -756,10 +756,10 @@ tapdisk_xenblkif_ring_stats_update(struct td_xenblkif *blkif)
 	struct blkif_common_back_ring *ring = NULL;
 	uLong *chksum = NULL;
 
-    if (!blkif)
+    if (unlikely(!blkif))
         return 0;
 
-    if (unlikely(blkif->dead))
+    if (unlikely(atomic_load(&blkif->dead)))
         return 0;
 
     ring = &blkif->queues[0].rings.common;

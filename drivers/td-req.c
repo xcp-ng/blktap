@@ -472,6 +472,7 @@ tapdisk_xenblkif_complete_request(struct td_blkif_queue * const queue,
 	bool processing_barrier_message;
 	bool blkif_destroyed = false;
 	uint64_t *ticks = NULL;
+	bool dead;
 
 	ASSERT(queue);
 	ASSERT(req);
@@ -506,7 +507,8 @@ tapdisk_xenblkif_complete_request(struct td_blkif_queue * const queue,
 			goto out;
 	}
 
-	if (likely(!blkif->dead)) {
+	dead = atomic_load(&blkif->dead);
+	if (likely(!dead)) {
 		if (blkif_rq_rd(&req->msg) && likely(!err)) {
 			_err = guest_copy2(blkif, queue->ctx->shared, req);
                         if (unlikely(_err)) {
@@ -577,7 +579,8 @@ tapdisk_xenblkif_complete_request(struct td_blkif_queue * const queue,
 	 * intelligently.
 	*/
 	if (!queue->barrier.msg) {
-		if (likely(!blkif->dead))
+		dead = atomic_load(&blkif->dead);
+		if (likely(!dead))
 			tapdisk_xenblkif_sched_chkrng(queue);
 	} else {
 		/*
@@ -598,8 +601,9 @@ tapdisk_xenblkif_complete_request(struct td_blkif_queue * const queue,
 	/*
 	 * Last request of a dead ring completes, destroy the ring.
 	 */
+	dead = atomic_load(&blkif->dead);
 	if (unlikely(1 == depth
-		&& blkif->dead
+		&& dead
 		&& !tapdisk_xenblkif_reqs_pending(queue))) {
 
 		RING_DEBUG(blkif, "destroying dead ring\n");

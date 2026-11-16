@@ -153,7 +153,7 @@ extern struct list_head _td_xenio_ctxs;
     do {							\
 	int found = 0;						\
 	tapdisk_xenio_for_each_blkif(_blkif, _ctx) {		\
-	    if (!_blkif->dead && _cond) {			\
+	    if (!atomic_load(&_blkif->dead) && _cond) {		\
 		found = 1;					\
 		break;						\
 	    }							\

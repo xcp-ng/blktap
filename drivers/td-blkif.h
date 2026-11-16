@@ -216,7 +216,7 @@ struct td_xenblkif {
         time_t last;
     } xenvbd_stats;
 
-	bool dead;
+	_Atomic bool dead;
 
 	int poll_duration; /* microseconds; 0 means no polling. */
 	int poll_idle_threshold;
