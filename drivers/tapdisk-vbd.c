@@ -576,6 +576,7 @@ int
 tapdisk_vbd_open_vdi(td_vbd_t *vbd, const char *name, td_flag_t flags, int prt_devnum, td_err *error)
 {
 	char *tmp = vbd->name;
+	td_flag_t prev_flags = vbd->flags;
 	int err;
 
 	td_err_init_errno(error);
@@ -662,7 +663,8 @@ fail:
 	if (!list_empty(&vbd->images))
 		tapdisk_image_close_chain(&vbd->images);
 
-	vbd->flags = 0;
+	/* resume retries with vbd->flags: don't drop the CBT log or read-only mode */
+	vbd->flags = prev_flags;
 
 	return td_err_set_errno(error, err);
 }
@@ -1009,13 +1011,18 @@ tapdisk_vbd_resume(td_vbd_t *vbd, const char *name, td_err *error)
 					strerror(-err));
 			goto resume_failed;
 		}
-		if (vbd->disk_info.size != disk_info.size
+		/* Live resize: the disk may only grow */
+		if (disk_info.size < vbd->disk_info.size
 				|| vbd->disk_info.sector_size != disk_info.sector_size
 				|| vbd->disk_info.info != disk_info.info) {
 			EPRINTF("VBD %d cannot change disk info\n", vbd->uuid);
 			err = -EMEDIUMTYPE;
 			goto resume_failed;
 		}
+		if (disk_info.size > vbd->disk_info.size)
+			DPRINTF("disk size increased: %"PRIu64" -> %"PRIu64" sectors\n",
+				(uint64_t)vbd->disk_info.size, (uint64_t)disk_info.size);
+		vbd->disk_info = disk_info;
 	}
 resume_failed:
 	if (err) {

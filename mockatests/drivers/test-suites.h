@@ -57,6 +57,15 @@ static const struct CMUnitTest tapdisk_vbd_tests[] = {
 	cmocka_unit_test(test_vbd_complete_block_status_request)
 };
 
+int block_log_setup(void **state);
+int block_log_teardown(void **state);
+void test_block_log_live_resize(void **state);
+
+static const struct CMUnitTest tapdisk_block_log_tests[] = {
+	cmocka_unit_test_setup_teardown(test_block_log_live_resize,
+		block_log_setup, block_log_teardown)
+};
+
 void test_nbdserver_new_protocol_handshake(void **state);
 void test_nbdserver_new_protocol_handshake_send_fails(void **state);
 static const struct CMUnitTest tapdisk_nbdserver_tests[] = {
