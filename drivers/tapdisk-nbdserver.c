@@ -116,6 +116,18 @@ struct td_nbdserver_req {
 	/* data buffer kept between two uses of this request */
 	void                   *buf;
 	size_t                  buf_size;
+
+	/*
+	 * Reply, in the tx_queue of the client until fully sent: tx_hdr_len bytes
+	 * of tx_hdr, then tx_len bytes of tx_data. tx_buf is freed with the request.
+	 */
+	struct list_head        tx_next;
+	char                    tx_hdr[sizeof(struct nbd_structured_reply) + sizeof(uint64_t)];
+	size_t                  tx_hdr_len;
+	void                   *tx_data;
+	size_t                  tx_len;
+	size_t                  tx_sent;
+	void                   *tx_buf;
 };
 
 /*
@@ -162,6 +174,8 @@ nbdreq_init(td_nbdserver_req_t *req)
 	req->buf = buf;
 	req->buf_size = buf_size;
 }
+
+static void tapdisk_nbdserver_tx_drop(td_nbdserver_client_t *client);
 
 int recv_fully_or_fail(int f, void *buf, size_t len) {
 	ssize_t res;
@@ -309,9 +323,9 @@ nbd_structured_reply_hdr(struct nbd_structured_reply *reply, const char *id,
 	reply->length = htobe32(length);
 }
 
-/* Send a final NBD_REPLY_TYPE_ERROR chunk, without a message */
-static int
-send_structured_reply_error(int fd, char *id, int error)
+/* A final NBD_REPLY_TYPE_ERROR chunk, without a message, in req->tx_hdr: returns its length */
+static size_t
+build_structured_reply_error(td_nbdserver_req_t *req, int error)
 {
 	struct {
 		struct nbd_structured_reply reply;
@@ -319,12 +333,14 @@ send_structured_reply_error(int fd, char *id, int error)
 		uint16_t msg_len;
 	} __attribute__((__packed__)) chunk;
 
-	nbd_structured_reply_hdr(&chunk.reply, id, NBD_REPLY_TYPE_ERROR,
+	_Static_assert(sizeof(chunk) <= sizeof(req->tx_hdr), "tx_hdr too small for an error chunk");
+
+	nbd_structured_reply_hdr(&chunk.reply, req->id, NBD_REPLY_TYPE_ERROR,
 				 sizeof(chunk.error) + sizeof(chunk.msg_len));
 	chunk.error = htobe32(tapdisk_nbdserver_errno(error));
 	chunk.msg_len = 0;
-
-	return send_fully_or_fail(fd, &chunk, sizeof(chunk));
+	memcpy(req->tx_hdr, &chunk, sizeof(chunk));
+	return sizeof(chunk);
 }
 
 /*
@@ -1008,6 +1024,8 @@ tapdisk_nbdserver_alloc_client(td_nbdserver_t *server)
 
 	client->client_fd = -1;
 	client->client_event_id = -1;
+	client->tx_event_id = -1;
+	INIT_LIST_HEAD(&client->tx_queue);
 	client->server = server;
 	pthread_mutex_lock(&server->mutex);
 	INIT_LIST_HEAD(&client->clientlist);
@@ -1044,6 +1062,9 @@ tapdisk_nbdserver_free_client(td_nbdserver_client_t *client)
 	if (client->client_event_id >= 0)
 		tapdisk_nbdserver_disable_client(client);
 
+	/* the replies not sent yet are dropped, their requests released */
+	tapdisk_nbdserver_tx_drop(client);
+
 	INFO("Freeing client, max used requests %d", client->max_used_reqs);
 
 	if (likely(!tapdisk_nbdserver_reqs_pending(client))) {
@@ -1069,8 +1090,31 @@ static void tapdisk_nbd_server_free_vreq(
 {
 	td_nbdserver_req_t *req = container_of(vreq, td_nbdserver_req_t, vreq);
 	nbdreq_buffer_put(req);
+	free(req->tx_buf);
+	req->tx_buf = NULL;
 	tapdisk_nbdserver_free_request(client, req, free_client_if_dead);
 }
+
+/*
+ * Drops the replies not sent yet and releases their requests.
+ */
+static void
+tapdisk_nbdserver_tx_drop(td_nbdserver_client_t *client)
+{
+	td_nbdserver_req_t *req, *next;
+
+	if (client->tx_event_id >= 0) {
+		tapdisk_server_unregister_event(client->tx_event_id);
+		client->tx_event_id = -1;
+	}
+
+	list_for_each_entry_safe(req, next, &client->tx_queue, tx_next) {
+		list_del(&req->tx_next);
+		tapdisk_nbd_server_free_vreq(client, &req->vreq, false);
+	}
+}
+
+static void tapdisk_nbdserver_tx_cb(event_id_t id, char mode, void *data);
 
 /*
  * Closes the connection of a client and frees it, or marks it dead until its
@@ -1091,6 +1135,116 @@ tapdisk_nbdserver_close_client(td_nbdserver_client_t *client)
 	pthread_mutex_unlock(&server->mutex);
 }
 
+/*
+ * Sends the queued replies without blocking: a client not reading its replies
+ * must not block tapdisk. What can't be sent now is sent when the socket becomes
+ * writable. A request is released once its reply is sent: a client not reading
+ * runs out of requests, and its socket is no longer read until it reads again.
+ */
+static void
+tapdisk_nbdserver_tx_flush(td_nbdserver_client_t *client)
+{
+	while (!list_empty(&client->tx_queue)) {
+		td_nbdserver_req_t *req =
+			list_first_entry(&client->tx_queue, td_nbdserver_req_t, tx_next);
+		struct iovec iov[2];
+		struct msghdr msg = { .msg_iov = iov, .msg_iovlen = 0 };
+		ssize_t rc;
+
+		if (req->tx_sent < req->tx_hdr_len) {
+			iov[msg.msg_iovlen].iov_base = req->tx_hdr + req->tx_sent;
+			iov[msg.msg_iovlen].iov_len = req->tx_hdr_len - req->tx_sent;
+			msg.msg_iovlen++;
+		}
+		if (req->tx_len) {
+			size_t done = req->tx_sent > req->tx_hdr_len ?
+				req->tx_sent - req->tx_hdr_len : 0;
+			iov[msg.msg_iovlen].iov_base = (char *)req->tx_data + done;
+			iov[msg.msg_iovlen].iov_len = req->tx_len - done;
+			msg.msg_iovlen++;
+		}
+
+		rc = sendmsg(client->client_fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			/*
+			 * The client is gone: close now rather than serve the requests
+			 * still in its socket. The client may be freed: return.
+			 */
+			ERR("Failed to send a reply: %s. Closing connection", strerror(errno));
+			tapdisk_nbdserver_close_client(client);
+			return;
+		}
+
+		req->tx_sent += rc;
+		if (req->tx_sent < req->tx_hdr_len + req->tx_len)
+			continue;
+
+		list_del(&req->tx_next);
+		tapdisk_nbd_server_free_vreq(client, &req->vreq, false);
+	}
+
+	/*
+	 * The write event is registered at the first reply that can't be sent,
+	 * then kept until the client is freed: masked while there is nothing to
+	 * send, as the socket is almost always writable and select() is
+	 * level-triggered.
+	 */
+	if (list_empty(&client->tx_queue)) {
+		if (client->tx_event_id >= 0)
+			tapdisk_server_mask_event(client->tx_event_id, 1);
+	} else if (client->tx_event_id >= 0) {
+		tapdisk_server_mask_event(client->tx_event_id, 0);
+	} else {
+		client->tx_event_id = tapdisk_server_register_event(SCHEDULER_POLL_WRITE_FD,
+								    client->client_fd, TV_ZERO,
+								    tapdisk_nbdserver_tx_cb,
+								    client);
+		if (client->tx_event_id < 0) {
+			ERR("Error registering the send event on client: %d. Closing connection",
+					client->tx_event_id);
+			tapdisk_nbdserver_close_client(client);
+		}
+	}
+}
+
+static void
+tapdisk_nbdserver_tx_cb(event_id_t id, char mode, void *data)
+{
+	tapdisk_nbdserver_tx_flush(data);
+}
+
+/*
+ * Queues the reply of a completed request: hdr_len bytes of req->tx_hdr, then
+ * len bytes of data.
+ */
+static void
+tapdisk_nbdserver_tx_reply(td_nbdserver_client_t *client, td_nbdserver_req_t *req,
+			   size_t hdr_len, void *data, size_t len)
+{
+	if (client->dead || client->client_fd < 0) {
+		ERR("Finishing request for client that has disappeared");
+		tapdisk_nbd_server_free_vreq(client, &req->vreq, true);
+		return;
+	}
+
+	bool idle = list_empty(&client->tx_queue);
+
+	req->tx_hdr_len = hdr_len;
+	req->tx_data = data;
+	req->tx_len = len;
+	req->tx_sent = 0;
+	list_add_tail(&req->tx_next, &client->tx_queue);
+
+	/* otherwise the previous replies wait for the socket to be writable */
+	if (idle)
+		tapdisk_nbdserver_tx_flush(client);
+}
+
+
 static void
 __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
 		void *token, int final)
@@ -1098,7 +1252,6 @@ __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
 	td_nbdserver_client_t *client = token;
 	td_nbdserver_req_t *req = container_of(vreq, td_nbdserver_req_t, vreq);
 	tapdisk_extents_t *extents = (tapdisk_extents_t *)(vreq->data);
-	void *buf = NULL;
 	ssize_t len = 0;
 
 	if (!err) {
@@ -1106,42 +1259,17 @@ __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
 		if ((req->flags & NBD_CMD_FLAG_REQ_ONE) && extents->count > 1)
 			extents->count = 1;
 
-		len = build_structured_reply_block_status(req->id, extents, &buf);
+		len = build_structured_reply_block_status(req->id, extents, &req->tx_buf);
 		if (len < 0)
 			err = -ENOMEM;
 	}
 	free_extents(extents);
 
-	if (err) {
-		if (send_structured_reply_error(client->client_fd, req->id, err) < 0)
-			ERR("Failed to send block status error reply");
-	} else if (send_fully_or_fail(client->client_fd, buf, len) < 0)
-		ERR("Failed to send block status reply");
-	free(buf);
-
-	tapdisk_nbd_server_free_vreq(client, vreq, true);
-}
-
-static int
-__tapdisk_nbdserver_send_structured_reply(
-	int fd, uint16_t type, uint16_t flags, char *handle, uint32_t length)
-{
-	struct nbd_structured_reply reply;
-	int rc = 0;
-
-	reply.magic = htobe32(NBD_STRUCTURED_REPLY_MAGIC);
-	reply.flags = htobe16(flags);
-	reply.type = htobe16(type);
-	memcpy(&reply.handle, handle, sizeof(reply.handle));
-	reply.length = htobe32(length);
-
-	rc = send_fully_or_fail(fd, &reply, sizeof(reply));
-	if (rc < 0) {
-		ERR("Short send/error in callback");
-		return -1;
-	}
-
-	return 0;
+	if (err)
+		tapdisk_nbdserver_tx_reply(client, req, build_structured_reply_error(req, err),
+					   NULL, 0);
+	else
+		tapdisk_nbdserver_tx_reply(client, req, 0, req->tx_buf, len);
 }
 
 static void
@@ -1151,11 +1279,11 @@ __tapdisk_nbdserver_structured_read_cb(
 	td_nbdserver_client_t *client = token;
 	td_nbdserver_t *server = client->server;
 	td_nbdserver_req_t *req = container_of(vreq, td_nbdserver_req_t, vreq);
+	struct nbd_structured_reply reply;
 	unsigned long long interval;
 	struct timeval now;
 	uint64_t offset;
-	int rc = 0;
-	int len = 0;
+	size_t len;
 
 	gettimeofday(&now, NULL);
 	interval = timeval_to_us(&now) - timeval_to_us(&vreq->ts);
@@ -1164,50 +1292,28 @@ __tapdisk_nbdserver_structured_read_cb(
 		INFO("Structured read took %llu microseconds to complete", interval);
 	}
 
-	if (client->client_fd < 0) {
-		ERR("Finishing request for client that has disappeared");
-		goto finish;
-	}
-
 	if (error) {
 		server->nbd_stats.stats->io_errors++;
-		if (send_structured_reply_error(client->client_fd, req->id, error) < 0)
-			ERR("Failed to send structured read error reply");
-		goto finish;
+		tapdisk_nbdserver_tx_reply(client, req, build_structured_reply_error(req, error),
+					   NULL, 0);
+		return;
 	}
 
 	len = vreq->iov->secs << SECTOR_SHIFT;
 
 	/* For now, say we're done, if we have to support multiple chunks it will be harder */
-	if (__tapdisk_nbdserver_send_structured_reply(
-		client->client_fd, NBD_REPLY_TYPE_OFFSET_DATA,
-		NBD_REPLY_FLAG_DONE, req->id, len + sizeof(uint64_t)) == -1)
-	{
-		ERR("Failed to send structured reply header");
-		goto finish;
-	}
-
-	offset = vreq->sec << SECTOR_SHIFT;
-	offset = htobe64(offset);
-	rc = send_fully_or_fail(client->client_fd, &offset, sizeof(offset));
-	if (rc < 0) {
-		ERR("Failed to send offset for structured read reply");
-		goto finish;
-	}
+	nbd_structured_reply_hdr(&reply, req->id, NBD_REPLY_TYPE_OFFSET_DATA,
+				 len + sizeof(offset));
+	offset = htobe64(vreq->sec << SECTOR_SHIFT);
+	memcpy(req->tx_hdr, &reply, sizeof(reply));
+	memcpy(req->tx_hdr + sizeof(reply), &offset, sizeof(offset));
 
 	server->nbd_stats.stats->read_reqs_completed++;
 	server->nbd_stats.stats->read_sectors += vreq->iov->secs;
 	server->nbd_stats.stats->read_total_ticks += interval;
-	rc = send_fully_or_fail(client->client_fd,
-				vreq->iov->base, len);
-	if (rc < 0) {
-		ERR("Short send/error in callback");
-		goto finish;
-	}
 
-finish:
-	nbdreq_buffer_put(req);
-	tapdisk_nbdserver_free_request(client, req, true);
+	tapdisk_nbdserver_tx_reply(client, req, sizeof(reply) + sizeof(offset),
+				   vreq->iov->base, len);
 }
 
 static void
@@ -1220,11 +1326,15 @@ __tapdisk_nbdserver_request_cb(td_vbd_request_t *vreq, int error,
 	unsigned long long interval;
 	struct timeval now;
 	struct nbd_reply reply;
-	int rc = 0;
+	void *data = NULL;
+	size_t len = 0;
+
+	_Static_assert(sizeof(reply) <= sizeof(req->tx_hdr), "tx_hdr too small for a simple reply");
 
 	reply.magic = htonl(NBD_REPLY_MAGIC);
 	reply.error = htonl(tapdisk_nbdserver_errno(error));
 	memcpy(reply.handle, req->id, sizeof(reply.handle));
+	memcpy(req->tx_hdr, &reply, sizeof(reply));
 
 	gettimeofday(&now, NULL);
 	interval = timeval_to_us(&now) - timeval_to_us(&vreq->ts);
@@ -1233,33 +1343,15 @@ __tapdisk_nbdserver_request_cb(td_vbd_request_t *vreq, int error,
 		INFO("Op %d request took %llu microseconds to complete", vreq->op, interval);
 	}
 
-	if (client->client_fd < 0) {
-		ERR("Finishing request for client that has disappeared");
-		goto finish;
-	}
-
-	rc = send_fully_or_fail(client->client_fd,
-				&reply,
-				sizeof(reply));
-	if (rc < 0) {
-		ERR("Short send/error in callback");
-		goto finish;
-	}
-
 	switch(vreq->op) {
 	case TD_OP_READ:
 		server->nbd_stats.stats->read_reqs_completed++;
 		server->nbd_stats.stats->read_sectors += vreq->iov->secs;
 		server->nbd_stats.stats->read_total_ticks += interval;
 		/* a simple reply carries the data only if the read succeeded */
-		if (error)
-			break;
-		rc = send_fully_or_fail(client->client_fd,
-					vreq->iov->base,
-					vreq->iov->secs << SECTOR_SHIFT);
-		if (rc < 0) {
-			ERR("Short send/error in callback");
-			goto finish;
+		if (!error) {
+			data = vreq->iov->base;
+			len = vreq->iov->secs << SECTOR_SHIFT;
 		}
 		break;
 	case TD_OP_WRITE:
@@ -1273,9 +1365,7 @@ __tapdisk_nbdserver_request_cb(td_vbd_request_t *vreq, int error,
 	if (error)
 		server->nbd_stats.stats->io_errors++;
 
-finish:
-	nbdreq_buffer_put(req);
-	tapdisk_nbdserver_free_request(client, req, true);
+	tapdisk_nbdserver_tx_reply(client, req, sizeof(reply), data, len);
 }
 
 void
