@@ -328,12 +328,12 @@ tdnbd_writer_cb(event_id_t eb, char mode, void *data)
 		if (tdnbd_write_some(prv->socket, &pos->header) > 0)
 			return;
 
-		if (ntohs(pos->nreq.type) == TAPDISK_NBD_CMD_WRITE) {
+		switch (ntohs(pos->nreq.type)) {
+		case TAPDISK_NBD_CMD_WRITE:
 			if (tdnbd_write_some(prv->socket, &pos->body) > 0)
 				return;
-		}
-
-		if (ntohs(pos->nreq.type) == TAPDISK_NBD_CMD_DISC) {
+			break;
+		case TAPDISK_NBD_CMD_DISC:
 			INFO("sent close request");
 			/*
 			 * We don't expect a response from a DISC, so move the
@@ -342,8 +342,10 @@ tdnbd_writer_cb(event_id_t eb, char mode, void *data)
 			list_move(&pos->queue, &prv->free_reqs);
 			prv->nr_free_count++;
 			prv->closed = 2;
-		} else {
+			break;
+		default:
 			list_move(&pos->queue, &prv->sent_reqs);
+			break;
 		}
 	}
 
