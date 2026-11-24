@@ -642,6 +642,56 @@ receive_info(int fd, char* buf, int size)
 	return recv_fully_or_fail(fd, buf, size);
 }
 
+/*
+ * Parse the payload of an NBD_OPT_SET_META_CONTEXT option: export name length,
+ * export name, number of queries, then each query as a length and a string.
+ * All these lengths come from the client: each one is checked against the
+ * option length before it is used.
+ *
+ * Sets *base_allocation if "base:allocation" is queried.
+ * Returns -1 if the payload is malformed.
+ */
+static int
+parse_meta_context_option(const char *buf, uint32_t len, bool *base_allocation)
+{
+	uint32_t pos = 0, exportnamelen, nr_queries, querylen;
+
+	*base_allocation = false;
+
+	if (len - pos < sizeof(exportnamelen))
+		return -1;
+	memcpy(&exportnamelen, &buf[pos], sizeof(exportnamelen));
+	exportnamelen = be32toh(exportnamelen);
+	pos += sizeof(exportnamelen);
+	if (exportnamelen > len - pos)
+		return -1;
+	pos += exportnamelen;
+
+	if (len - pos < sizeof(nr_queries))
+		return -1;
+	memcpy(&nr_queries, &buf[pos], sizeof(nr_queries));
+	nr_queries = be32toh(nr_queries);
+	pos += sizeof(nr_queries);
+
+	/* each query takes at least 4 bytes: the loop is bounded by len */
+	while (nr_queries--) {
+		if (len - pos < sizeof(querylen))
+			return -1;
+		memcpy(&querylen, &buf[pos], sizeof(querylen));
+		querylen = be32toh(querylen);
+		pos += sizeof(querylen);
+		if (querylen > len - pos)
+			return -1;
+
+		INFO("Meta context query '%.*s'", (int)(querylen > 64 ? 64 : querylen), &buf[pos]);
+		if (querylen == 15 && strncmp(&buf[pos], "base:allocation", 15) == 0)
+			*base_allocation = true;
+		pos += querylen;
+	}
+
+	return 0;
+}
+
 static int
 receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zeroes)
 {
@@ -754,10 +804,7 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 			case NBD_OPT_SET_META_CONTEXT:
 			{
 				char *buf = NULL;
-				uint32_t opt_index;
-				uint32_t exportnamelen;
-				uint32_t nr_queries;
-				uint32_t querylen;
+				bool base_allocation;
 
 				INFO("Processing NBD_OPT_SET_META_CONTEXT");
 				if (!(buf=malloc(opt_len + 1))) { ERR("malloc fail"); goto fail; }
@@ -766,34 +813,20 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 					goto fail;
 				}
 
-				memcpy (&exportnamelen, &buf[0], 4);
-				exportnamelen = be32toh (exportnamelen);
-				opt_index = 4 + exportnamelen;
-
-				memcpy (&nr_queries, &buf[opt_index], 4);
-				nr_queries = be32toh (nr_queries);
-				opt_index += 4;
-				while (nr_queries > 0) {
-					char temp[16];
-					memcpy (&querylen, &buf[opt_index], 4);
-					querylen = be32toh (querylen);
-					opt_index += 4;
-					memcpy (temp, &buf[opt_index], 15);
-					temp[15]= '\0';
-					INFO("actual string %s\n", temp);
-					if (querylen == 15 && strncmp (&buf[opt_index], "base:allocation", 15) == 0) {
-						if (send_meta_context (new_fd, NBD_REP_META_CONTEXT, 1, "base:allocation") !=0) {
-							free(buf);
-							goto fail;
-						}
-					}
-					nr_queries--;
-				}
-				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK) == -1) {
+				if (parse_meta_context_option(buf, opt_len, &base_allocation) < 0) {
+					ERR("Invalid NBD_OPT_SET_META_CONTEXT payload");
 					free(buf);
-					goto fail;
+					if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_INVALID))
+						goto fail;
+					break;
 				}
 				free(buf);
+
+				if (base_allocation &&
+				    send_meta_context (new_fd, NBD_REP_META_CONTEXT, 1, "base:allocation") != 0)
+					goto fail;
+				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK) == -1)
+					goto fail;
 			}
 			break;
 			default:
