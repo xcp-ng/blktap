@@ -1265,8 +1265,8 @@ tapback_backend_handle_backend_watch(backend_t *backend,
                  * FIXME Shall we watch the child process?
                  */
             } else { /* child */
-                /* name -d -x <domid> [-v] [-b] [-q] NULL */
-                char *args[8];
+                /* name -d -x <domid> [-v] [-b] [-q] -i <segments> NULL */
+                char *args[10];
                 int i = 0;
 
                 args[i++] = (char*)tapback_name;
@@ -1284,6 +1284,13 @@ tapback_backend_handle_backend_watch(backend_t *backend,
 		    args[i++] = "-b";
 		if (!backend->multiqueue)
 		    args[i++] = "-q";
+                args[i++] = "-i";
+                err = asprintf(&args[i++], "%u", backend->indirect_segments);
+                if (err == -1) {
+                    err = -errno;
+                    WARN(NULL, "failed to asprintf: %s\n", strerror(-err));
+                    abort();
+                }
                 args[i] = NULL;
                 /*
                  * TODO we're hard-coding the name of the binary, better let
