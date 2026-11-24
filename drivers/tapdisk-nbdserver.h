@@ -164,6 +164,11 @@ struct td_nbdserver_client {
 	size_t                  req_hdr_got;
 	/* bytes of the write payload of conn_state_vreq received so far */
 	size_t                  write_got;
+
+	/* replies not fully sent yet, and the event waiting for the socket to be
+	 * writable: registered at the first blocked send, masked when idle */
+	struct list_head        tx_queue;
+	event_id_t              tx_event_id;
 };
 
 td_nbdserver_t *tapdisk_nbdserver_alloc(td_vbd_t *, td_disk_info_t, nbd_protocol_style_t);
