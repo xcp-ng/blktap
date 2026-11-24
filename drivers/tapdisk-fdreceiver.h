@@ -31,7 +31,7 @@
 
 typedef void (*fd_cb_t) (int fd, char *msg, void *data);
 
-struct td_fdreceiver *td_fdreceiver_start(char *path, fd_cb_t, void *data);
+struct td_fdreceiver *td_fdreceiver_start(const char *path, fd_cb_t, void *data);
 void td_fdreceiver_stop(struct td_fdreceiver *);
 
 struct td_fdreceiver {
