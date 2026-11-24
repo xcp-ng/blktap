@@ -1077,6 +1077,24 @@ static void tapdisk_nbd_server_free_vreq(
 	tapdisk_nbdserver_free_request(client, req, free_client_if_dead);
 }
 
+/*
+ * Closes the connection of a client and frees it, or marks it dead until its
+ * requests in flight complete.
+ */
+static void
+tapdisk_nbdserver_close_client(td_nbdserver_client_t *client)
+{
+	td_nbdserver_t *server = client->server;
+
+	if (client->client_fd >= 0) {
+		close(client->client_fd);
+		/* the replies of the requests still in flight must not go to a reused fd */
+		client->client_fd = -1;
+	}
+	pthread_mutex_lock(&server->mutex);
+	tapdisk_nbdserver_free_client(client);
+	pthread_mutex_unlock(&server->mutex);
+}
 
 static void
 __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
@@ -1617,10 +1635,7 @@ queue:
 fail:
 	if (vreq)
 		tapdisk_nbd_server_free_vreq(client, vreq, false);
-	close(client->client_fd);
-	pthread_mutex_lock(&server->mutex);
-	tapdisk_nbdserver_free_client(client);
-	pthread_mutex_unlock(&server->mutex);
+	tapdisk_nbdserver_close_client(client);
 	return;
 }
 
