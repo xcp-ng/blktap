@@ -1251,6 +1251,9 @@ __tapdisk_nbdserver_request_cb(td_vbd_request_t *vreq, int error,
 		server->nbd_stats.stats->read_reqs_completed++;
 		server->nbd_stats.stats->read_sectors += vreq->iov->secs;
 		server->nbd_stats.stats->read_total_ticks += interval;
+		/* a simple reply carries the data only if the read succeeded */
+		if (error)
+			break;
 		rc = send_fully_or_fail(client->client_fd,
 					vreq->iov->base,
 					vreq->iov->secs << SECTOR_SHIFT);
