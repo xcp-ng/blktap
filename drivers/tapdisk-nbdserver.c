@@ -78,6 +78,18 @@
 /* buffers up to this size are kept: NBD_SERVER_NUM_REQS (8) per client => 32 MiB at most */
 #define NBD_SERVER_KEPT_BUFFER_MAX (4 * MEGABYTES)
 
+/* FIXME: add a matrix of authorized transitions ? */
+#define NBD_CONN_STATE_CONNECTED              (1 << 0)
+#define NBD_CONN_STATE_DISCONNECTED           (1 << 1)
+#define NBD_CONN_STATE_BLOCK_REQ_RECV         (1 << 2)
+#define NBD_CONN_STATE_BLOCK_CMD_STATUS       (1 << 3)
+#define NBD_CONN_STATE_BLOCK_CMD_READ         (1 << 4)
+#define NBD_CONN_STATE_BLOCK_CMD_WRITE        (1 << 5)
+#define NBD_CONN_STATE_BLOCK_CMD_WRITE_DATA   (1 << 6)
+#define NBD_CONN_STATE_CLI_RUNNING	()
+#define NBD_CONN_STATE_HSHK_START             (1 << 7)
+#define NBD_CONN_STATE_HSHK_OPT_RECV          (1 << 8)
+
 static const uint16_t default_nbd_flags = (NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES);
 
 /*
@@ -200,6 +212,33 @@ int send_fully_or_fail(int f, const void *buf, size_t len) {
 	}
 
 	return -err;
+}
+
+/*
+ * Receive what is available, without blocking, into buf at offset *got, up to
+ * len bytes in total: a request or its payload can arrive in several pieces.
+ *
+ * Returns 1 when the len bytes are there, 0 to wait for more, -ECONNRESET when
+ * the peer closed the connection, or another negative errno.
+ */
+static int
+recv_some(int fd, void *buf, size_t len, size_t *got)
+{
+	ssize_t rc;
+
+	if (*got == len)
+		return 1;
+
+	rc = recv(fd, (char *)buf + *got, len - *got, MSG_DONTWAIT);
+	if (rc > 0) {
+		*got += rc;
+		return *got == len;
+	}
+	if (rc == 0)
+		return -ECONNRESET;
+	if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+		return 0;
+	return -errno;
 }
 
 void
@@ -926,6 +965,13 @@ tapdisk_nbdserver_enable_client(td_nbdserver_client_t *client)
 		return client->client_event_id;
 	}
 
+	/*
+	 * Only after the handshake: an unpause enables the client again, maybe in
+	 * the middle of a write payload.
+	 */
+	if (client->conn_state == NBD_CONN_STATE_HSHK_START)
+		client->conn_state = NBD_CONN_STATE_BLOCK_REQ_RECV;
+
 	return client->client_event_id;
 }
 
@@ -976,6 +1022,11 @@ tapdisk_nbdserver_alloc_client(td_nbdserver_t *server)
 	client->paused = 0;
 	client->dead = false;
 	client->structured_reply = false;
+
+	client->conn_state = NBD_CONN_STATE_HSHK_START;
+	client->conn_state_vreq = NULL;
+	client->req_hdr_got = 0;
+	client->write_got = 0;
 
 	return client;
 
@@ -1420,13 +1471,41 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 	int fd = client->client_fd;
 	td_vbd_request_t *vreq = NULL;
 	struct nbd_request request;
+	tapdisk_extents_t *extents;
 
-	/* Read the request the client has sent */
-	rc = recv_fully_or_fail(fd, &request, sizeof(request));
-	if (rc < 0) {
-		ERR("failed to receive from client. Closing connection");
+	/*
+	 * The client socket is read without blocking: a request header or a
+	 * write payload may come in several pieces, kept in the client between
+	 * two calls. Only two states: waiting for a request header, or for the
+	 * payload of a write. The requests in flight do not change the state, so
+	 * the client can send the next request before the previous reply.
+	 */
+	switch (client->conn_state) {
+	case NBD_CONN_STATE_BLOCK_REQ_RECV:
+		break;
+	case NBD_CONN_STATE_BLOCK_CMD_WRITE_DATA:
+		ASSERT(client->conn_state_vreq);
+		vreq = client->conn_state_vreq;
+		goto write_data;
+	default:
+		ERR("unexpected connection state %d", client->conn_state);
 		goto fail;
 	}
+
+	rc = recv_some(fd, &client->req_hdr, sizeof(client->req_hdr), &client->req_hdr_got);
+	if (rc < 0) {
+		if (rc == -ECONNRESET && client->req_hdr_got == 0)
+			INFO("Client closed the connection");
+		else
+			ERR("failed to receive a request (%zu/%zu bytes): %s. Closing connection",
+			    client->req_hdr_got, sizeof(client->req_hdr), strerror(-rc));
+		goto fail;
+	}
+	if (rc == 0)
+		return;
+
+	request = client->req_hdr;
+	client->req_hdr_got = 0;
 
 	if (request.magic != htonl(NBD_REQUEST_MAGIC)) {
 		ERR("Not enough magic, %X", request.magic);
@@ -1454,7 +1533,7 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		        __tapdisk_nbdserver_request_cb;
 		vreq->op = TD_OP_READ;
                 server->nbd_stats.stats->read_reqs_submitted++;
-		break;
+		goto queue;
 	case TAPDISK_NBD_CMD_WRITE:
 		vreq = create_request_vreq(client, request, len);
 		if (!vreq) {
@@ -1464,14 +1543,12 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		vreq->cb = __tapdisk_nbdserver_request_cb;
 		vreq->op = TD_OP_WRITE;
 		server->nbd_stats.stats->write_reqs_submitted++;
-		rc = recv_fully_or_fail(fd, vreq->iov->base, len);
-		if (rc < 0) {
-			ERR("Short send or error in "
-			    "callback: %d", rc);
-			goto fail;
-		}
 
-		break;
+		client->conn_state = NBD_CONN_STATE_BLOCK_CMD_WRITE_DATA;
+		client->conn_state_vreq = vreq;
+		client->write_got = 0;
+		/* the payload often comes with the header: try to read it now */
+		goto write_data;
 	case TAPDISK_NBD_CMD_DISC:
 		INFO("Received close message. Sending reconnect header");
 		pthread_mutex_lock(&server->mutex);
@@ -1482,7 +1559,6 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		INFO("Sent initial connection message");
 		return;
 	case TAPDISK_NBD_CMD_BLOCK_STATUS:
-	{
 		if (!client->structured_reply)
 			ERR("NBD_CMD_BLOCK_STATUS: when not in structured reply");
 
@@ -1496,7 +1572,7 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 			ERR("Failed to create vreq");
 			goto fail;
 		}
-		tapdisk_extents_t *extents = (tapdisk_extents_t*)malloc(sizeof(tapdisk_extents_t));
+		extents = (tapdisk_extents_t*)malloc(sizeof(tapdisk_extents_t));
 		if(extents == NULL) {
 			ERR("Could not allocate memory for tapdisk_extents_t");
 			goto fail;
@@ -1505,13 +1581,31 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		vreq->data = extents;
 		vreq->cb = __tapdisk_nbdserver_block_status_cb;
 		vreq->op = TD_OP_BLOCK_STATUS;
-	}
-		break;
+		goto queue;
 	default:
 		ERR("Unsupported operation: 0x%x", request.type);
 		goto fail;
 	}
 
+	/* every case above leaves with goto or return: never fall into write_data */
+	abort();
+
+write_data:
+	len = vreq->iov->secs << SECTOR_SHIFT;
+	rc = recv_some(fd, vreq->iov->base, len, &client->write_got);
+	if (rc < 0) {
+		ERR("failed to receive a write payload (%zu/%u bytes): %s. Closing connection",
+		    client->write_got, len, strerror(-rc));
+		goto fail;
+	}
+	if (rc == 0)
+		return;
+
+	client->conn_state = NBD_CONN_STATE_BLOCK_REQ_RECV;
+	client->conn_state_vreq = NULL;
+	client->write_got = 0;
+
+queue:
 	rc = tapdisk_vbd_queue_request(server->vbd, vreq);
 	if (rc) {
 		ERR("tapdisk_vbd_queue_request failed: %d", rc);
