@@ -152,6 +152,18 @@ struct td_nbdserver_client {
 	bool                    structured_reply;
 
 	int                     max_used_reqs;
+
+	/**
+	 * Connection tracking
+	 */
+	unsigned int            conn_state;
+	td_vbd_request_t        *conn_state_vreq;
+
+	/* request header being received, and bytes received so far */
+	struct nbd_request      req_hdr;
+	size_t                  req_hdr_got;
+	/* bytes of the write payload of conn_state_vreq received so far */
+	size_t                  write_got;
 };
 
 td_nbdserver_t *tapdisk_nbdserver_alloc(td_vbd_t *, td_disk_info_t, nbd_protocol_style_t);
