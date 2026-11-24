@@ -192,7 +192,7 @@ td_fdreceiver_stop(struct td_fdreceiver *fdreceiver)
 }
 
 struct td_fdreceiver *
-td_fdreceiver_start(char *path, fd_cb_t callback, void *data)
+td_fdreceiver_start(const char *path, fd_cb_t callback, void *data)
 {
 	int s = -1;
 	struct sockaddr_un local;
@@ -239,7 +239,6 @@ td_fdreceiver_start(char *path, fd_cb_t callback, void *data)
 	len = strlen(local.sun_path) + sizeof(local.sun_family);
 
 	s = socket(AF_UNIX, SOCK_STREAM, 0);
-
 	if (s < 0) {
 		ERROR("td_fdreceiver_start: error creating socket "
 				"(path=%s)", path);
