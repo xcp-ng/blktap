@@ -71,7 +71,16 @@
 #define NBD_SERVER_NUM_REQS 8
 #define MAX_REQUEST_SIZE (64 * MEGABYTES)
 
-/* the requests must be sector-aligned: see tapdisk_nbdserver_clientcb() */
+/*
+ * The requests must be sector-aligned: see tapdisk_nbdserver_clientcb().
+ *
+ * The max is one VHD block, below the 32 MiB that the protocol lets a client
+ * assume. The VHD driver splits a request into one sub-request per range of
+ * its bitmap, taken from a fixed pool of 352: a request needing more
+ * sub-requests than the pool holds fails with EBUSY and is retried whole
+ * until it times out, at 90% CPU. On a VHD with every other 4 KiB written,
+ * a request of 32 MiB never completes.
+ */
 #define NBD_INFO_BLOCK_SIZE_MIN   512
 #define NBD_INFO_BLOCK_SIZE_PREF  4096
 #define NBD_INFO_BLOCK_SIZE_MAX   (2 * MEGABYTES)
@@ -1573,6 +1582,41 @@ failreq:
 }
 
 
+/*
+ * A request must respect what the server announces: its offset and length
+ * aligned on the min block size, its length not above the max block size,
+ * and no command flag but REQ_ONE on a block status.
+ */
+static int
+tapdisk_nbdserver_check_request(td_nbdserver_client_t *client,
+				const struct nbd_request *request, uint32_t len)
+{
+	uint16_t flags = request->type == TAPDISK_NBD_CMD_BLOCK_STATUS ?
+		NBD_CMD_FLAG_REQ_ONE : 0;
+
+	if ((len | request->from) & (NBD_INFO_BLOCK_SIZE_MIN - 1)) {
+		ERR("Request not aligned on %d bytes (%"PRIu64", %"PRIu32")",
+		    NBD_INFO_BLOCK_SIZE_MIN, request->from, len);
+		return -EINVAL;
+	}
+
+	/*
+	 * The max block size is enforced for every client, even one that didn't
+	 * ask for it with NBD_INFO_BLOCK_SIZE, which may assume the default of the
+	 * protocol, 32 MiB: see NBD_INFO_BLOCK_SIZE_MAX for why it is lower.
+	 * The length of a block status is a hint: it is shortened.
+	 */
+	if (request->type != TAPDISK_NBD_CMD_BLOCK_STATUS && len > NBD_INFO_BLOCK_SIZE_MAX)
+		return -EINVAL;
+
+	if (request->flags & ~flags) {
+		ERR("Unsupported flags 0x%x for command %u", request->flags, request->type);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 void
 tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 {
@@ -1628,10 +1672,8 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 	request.flags = ntohs(request.flags);
 	request.type  = ntohs(request.type);
 	len = ntohl(request.len);
-	if (((len & 0x1ff) != 0) || ((request.from & 0x1ff) != 0)) {
-		ERR("Non sector-aligned request (%"PRIu64", %d)", request.from, len);
+	if (tapdisk_nbdserver_check_request(client, &request, len) < 0)
 		goto fail;
-	}
 
 	switch(request.type) {
 	case TAPDISK_NBD_CMD_READ:
