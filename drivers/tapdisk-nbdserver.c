@@ -71,7 +71,8 @@
 #define NBD_SERVER_NUM_REQS 8
 #define MAX_REQUEST_SIZE (64 * MEGABYTES)
 
-#define NBD_INFO_BLOCK_SIZE_MIN   1
+/* the requests must be sector-aligned: see tapdisk_nbdserver_clientcb() */
+#define NBD_INFO_BLOCK_SIZE_MIN   512
 #define NBD_INFO_BLOCK_SIZE_PREF  4096
 #define NBD_INFO_BLOCK_SIZE_MAX   (2 * MEGABYTES)
 
