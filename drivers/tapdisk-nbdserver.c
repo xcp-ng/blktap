@@ -97,7 +97,7 @@
 #define NBD_CONN_STATE_BLOCK_CMD_WRITE        (1 << 5)
 #define NBD_CONN_STATE_BLOCK_CMD_WRITE_DATA   (1 << 6)
 #define NBD_CONN_STATE_CLI_RUNNING	()
-#define NBD_CONN_STATE_HSHK_START             (1 << 7)
+#define NBD_CONN_STATE_HANDSHAKE              (1 << 7)
 #define NBD_CONN_STATE_HSHK_OPT_RECV          (1 << 8)
 
 static const uint16_t default_nbd_flags = (NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES);
@@ -1038,7 +1038,8 @@ tapdisk_nbdserver_alloc_client(td_nbdserver_t *server)
 	client->dead = false;
 	client->structured_reply = false;
 
-	client->conn_state = NBD_CONN_STATE_HSHK_START;
+	/* the negotiation of its style sets its first state */
+	client->conn_state = NBD_CONN_STATE_CONNECTED;
 	client->conn_state_vreq = NULL;
 	client->req_hdr_got = 0;
 	client->write_got = 0;
@@ -1399,6 +1400,10 @@ fail:
 	tapdisk_nbdserver_close_client(client);
 }
 
+/*
+ * Sends the newstyle greeting: the handshake goes on in
+ * tapdisk_nbdserver_clientcb(), in the HANDSHAKE state.
+ */
 int
 tapdisk_nbdserver_new_protocol_handshake(td_nbdserver_client_t *client, int new_fd)
 {
@@ -1413,32 +1418,21 @@ tapdisk_nbdserver_new_protocol_handshake(td_nbdserver_client_t *client, int new_
 		ERR("Sending newstyle handshake");
 		return -1;
 	}
-	/* We may need to wait upto 40 seconds for a reply especially during
-	 * SXM contexts, so wait for it with the client event, and return so
-	 * that tapdisk is reponsive during the interim */
-	client->conn_state = NBD_CONN_STATE_HSHK_START;
-	if (tapdisk_nbdserver_enable_client(client) < 0) {
-		ERR("Error enabling client");
-		return -1;
-	}
+	client->conn_state = NBD_CONN_STATE_HANDSHAKE;
 	return 0;
 }
 
-static void
-tapdisk_nbdserver_newclient_fd_old(td_nbdserver_t *server, int new_fd)
+/*
+ * Sends the oldstyle negotiation: the magic, the export size and the flags.
+ * There is nothing to receive: the client goes straight to the transmission.
+ */
+static int
+tapdisk_nbdserver_old_protocol_handshake(td_nbdserver_client_t *client)
 {
-	td_nbdserver_client_t *client;
+	td_nbdserver_t *server = client->server;
 	char buffer[256];
-	int rc;
 	uint64_t tmp64;
 	uint32_t tmp32;
-
-	ASSERT(server);
-	ASSERT(new_fd >= 0);
-
-	INFO("Got a new client!");
-
-	/* Spit out the NBD connection stuff */
 
 	memcpy(buffer, "NBDMAGIC", 8);
 	tmp64 = htonll(NBD_NEGOTIATION_MAGIC);
@@ -1450,40 +1444,24 @@ tapdisk_nbdserver_newclient_fd_old(td_nbdserver_t *server, int new_fd)
 	memcpy(buffer + 24, &tmp32, sizeof(tmp32));
 	bzero(buffer + 28, 124);
 
-	rc = send_fully_or_fail(new_fd, buffer, 152);
-	if (rc < 0) {
-		close(new_fd);
+	if (send_fully_or_fail(client->client_fd, buffer, 152) < 0) {
 		INFO("Write failed in negotiation");
-		return;
+		return -1;
 	}
-
-	INFO("About to alloc client");
-	client = tapdisk_nbdserver_alloc_client(server);
-	if (client == NULL) {
-		ERR("Error allocating client");
-		close(new_fd);
-		return;
-	}
-
-	INFO("Got an allocated client at %p", client);
-	client->client_fd = new_fd;
-	/* no handshake to receive in the oldstyle negotiation */
 	client->conn_state = NBD_CONN_STATE_BLOCK_REQ_RECV;
-
-	INFO("About to enable client on fd %d", client->client_fd);
-	if (tapdisk_nbdserver_enable_client(client) < 0) {
-		ERR("Error enabling client");
-		pthread_mutex_lock(&server->mutex);
-		tapdisk_nbdserver_free_client(client);
-		pthread_mutex_unlock(&server->mutex);
-		close(new_fd);
-	}
+	return 0;
 }
 
+/*
+ * A new connection: allocates the client, sends the negotiation of the style,
+ * then waits for the client with its event.
+ */
 static void
-tapdisk_nbdserver_newclient_fd_new_fixed(td_nbdserver_t *server, int new_fd)
+tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd,
+			       nbd_protocol_style_t style)
 {
 	td_nbdserver_client_t *client;
+	int rc = -1;
 
 	ASSERT(server);
 	ASSERT(new_fd >= 0);
@@ -1498,30 +1476,33 @@ tapdisk_nbdserver_newclient_fd_new_fixed(td_nbdserver_t *server, int new_fd)
 		return;
 	}
 	INFO("Got an allocated client at %p", client);
-
 	client->client_fd = new_fd;
 
-	if(tapdisk_nbdserver_new_protocol_handshake(client, new_fd) != 0) {
-		ERR("Error handshaking new client connection");
-		pthread_mutex_lock(&server->mutex);
-		tapdisk_nbdserver_free_client(client);
-		pthread_mutex_unlock(&server->mutex);
-		close(new_fd);
-		return;
+	switch (style) {
+	case TAPDISK_NBD_PROTOCOL_OLD:
+		rc = tapdisk_nbdserver_old_protocol_handshake(client);
+		break;
+	case TAPDISK_NBD_PROTOCOL_NEW:
+		rc = tapdisk_nbdserver_new_protocol_handshake(client, new_fd);
+		break;
 	}
-}
+	if (rc < 0) {
+		ERR("Error handshaking new client connection");
+		goto fail;
+	}
 
-static void
-tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd)
-{
-	switch (server->style) {
-		case TAPDISK_NBD_PROTOCOL_OLD:
-			tapdisk_nbdserver_newclient_fd_old(server, new_fd);
-			break;
-		case TAPDISK_NBD_PROTOCOL_NEW:
-			tapdisk_nbdserver_newclient_fd_new_fixed(server, new_fd);
-			break;
-	};
+	/* We may need to wait upto 40 seconds for a reply especially during
+	 * SXM contexts, so wait for it with the client event, and return so
+	 * that tapdisk is reponsive during the interim */
+	INFO("About to enable client on fd %d", new_fd);
+	if (tapdisk_nbdserver_enable_client(client) < 0) {
+		ERR("Error enabling client");
+		goto fail;
+	}
+	return;
+
+fail:
+	tapdisk_nbdserver_close_client(client);
 }
 
 static td_vbd_request_t *create_request_vreq(
@@ -1621,7 +1602,7 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 	 * the client can send the next request before the previous reply.
 	 */
 	switch (client->conn_state) {
-	case NBD_CONN_STATE_HSHK_START:
+	case NBD_CONN_STATE_HANDSHAKE:
 		tapdisk_nbdserver_handshake(client);
 		return;
 	case NBD_CONN_STATE_BLOCK_REQ_RECV:
@@ -1696,7 +1677,7 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		tapdisk_nbdserver_free_client(client);
 		pthread_mutex_unlock(&server->mutex);
 		INFO("About to send initial connection message");
-		tapdisk_nbdserver_newclient_fd(server, fd);
+		tapdisk_nbdserver_newclient_fd(server, fd, server->style);
 		INFO("Sent initial connection message");
 		return;
 	case TAPDISK_NBD_CMD_BLOCK_STATUS:
@@ -1773,7 +1754,7 @@ tapdisk_nbdserver_fdreceiver_cb(int fd, char *msg, void *data)
 
 	INFO("Received fd %d with msg: %s", fd, msg);
 
-	tapdisk_nbdserver_newclient_fd(server, fd);
+	tapdisk_nbdserver_newclient_fd(server, fd, server->style);
 }
 
 static void
@@ -1804,7 +1785,7 @@ tapdisk_nbdserver_newclient(event_id_t id, char mode, void *data)
 
 	INFO("server: got connection from %s\n", s);
 
-	tapdisk_nbdserver_newclient_fd(server, new_fd);
+	tapdisk_nbdserver_newclient_fd(server, new_fd, server->style);
 }
 
 static void
@@ -1828,7 +1809,8 @@ tapdisk_nbdserver_newclient_unix(event_id_t id, char mode, void *data)
 
 	INFO("server: got connection fd = %d\n", new_fd);
 
-	tapdisk_nbdserver_newclient_fd_new_fixed(server, new_fd);
+	/* the unix socket speaks newstyle, whatever the style of the server */
+	tapdisk_nbdserver_newclient_fd(server, new_fd, TAPDISK_NBD_PROTOCOL_NEW);
 }
 
 td_nbdserver_t *
