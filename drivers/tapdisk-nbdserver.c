@@ -2184,6 +2184,15 @@ tapdisk_nbdserver_unpause(td_nbdserver_t *server)
 				return err;
 			}
 			pos->paused = 0;
+			/*
+			 * Its requests may all still wait for their replies to be
+			 * sent: keep it masked until one is free, as
+			 * tapdisk_nbdserver_alloc_request() did.
+			 */
+			pthread_mutex_lock(&pos->mutex);
+			if (pos->n_reqs_free == 0)
+				tapdisk_server_mask_event(pos->client_event_id, 1);
+			pthread_mutex_unlock(&pos->mutex);
 		}
 	}
 	pthread_mutex_unlock(&server->mutex);
