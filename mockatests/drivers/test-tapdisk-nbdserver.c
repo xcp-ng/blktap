@@ -61,9 +61,20 @@ test_nbdserver_new_protocol_handshake(void **state)
 	expect_int_value(__wrap_send, flags, 0);
 	will_return(__wrap_send, sizeof(handshake));
 
-	client.server = &server;
+	/* then the log messages, which go to syslog through send() */
+	expect_any_always(__wrap_send, buf);
+	expect_any_always(__wrap_send, fd);
+	expect_any_always(__wrap_send, size);
+	expect_any_always(__wrap_send, flags);
+	will_return_int_always(__wrap_send, 0);
 
-	expect_ptr_value(__wrap_tapdisk_server_register_event, cb, tapdisk_nbdserver_handshake_cb);
+	bzero(&client, sizeof(client));
+	client.server = &server;
+	client.client_fd = new_fd;
+	client.client_event_id = -1;
+
+	/* the client event, the same for the handshake and the transmission */
+	expect_ptr_value(__wrap_tapdisk_server_register_event, cb, tapdisk_nbdserver_clientcb);
 	expect_int_value(__wrap_tapdisk_server_register_event, mode, SCHEDULER_POLL_READ_FD);
 	int err = tapdisk_nbdserver_new_protocol_handshake(&client, new_fd);
 	assert_int_equal(err, 0);
