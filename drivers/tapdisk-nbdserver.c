@@ -327,56 +327,42 @@ send_structured_reply_error(int fd, char *id, int error)
 	return send_fully_or_fail(fd, &chunk, sizeof(chunk));
 }
 
-static int
-send_structured_reply_block_status (int fd, char *id, struct tapdisk_extents *extents)
+/*
+ * The structured reply of a block status request, in a buffer allocated in *buf:
+ * the header, the context ID and the block descriptors. Returns its length, or -1.
+ */
+static ssize_t
+build_structured_reply_block_status(const char *id, struct tapdisk_extents *extents, void **buf)
 {
 	struct nbd_structured_reply reply;
 	struct nbd_block_descriptor *blocks;
-	size_t i, nr_blocks = extents->count;
-	uint32_t context_id;
-	int ret = 0;
+	size_t blocks_len = extents->count * sizeof(struct nbd_block_descriptor);
+	uint32_t context_id = htobe32(base_allocation_id);
+	size_t len = sizeof(reply) + sizeof(context_id) + blocks_len;
+	char *p;
 
-	blocks = convert_extents_to_block_descriptors (extents);
-	if(blocks == NULL) {
+	blocks = convert_extents_to_block_descriptors(extents);
+	if (!blocks) {
 		ERR("Could not allocate blocks for extents");
-		ret = -1;
-		goto done;
+		return -1;
 	}
 
-	reply.magic = htobe32 (NBD_STRUCTURED_REPLY_MAGIC);
-	memcpy(&reply.handle, id, sizeof(reply.handle));
-	reply.flags = htobe16 (NBD_REPLY_FLAG_DONE);
-	reply.type = htobe16 (NBD_REPLY_TYPE_BLOCK_STATUS);
-	reply.length = htobe32 (sizeof context_id +
-				nr_blocks * sizeof (struct nbd_block_descriptor));
-
-	int rc = send (fd, &reply, sizeof(reply), 0);
-	if(rc != sizeof(reply)) {
-		ERR("Could  not send stuctured reply struct");
-		ret = -errno;
-		goto done;
+	p = malloc(len);
+	if (!p) {
+		ERR("Could not allocate the block status reply");
+		free(blocks);
+		return -1;
 	}
 
-	context_id = htobe32 (base_allocation_id);
-
-	rc = send (fd, &context_id, sizeof(context_id), 0);
-	if(rc != sizeof(context_id)) {
-		ERR("Could  not send contect_id");
-		ret = -errno;
-		goto done;
-	}
-
-	for (i = 0; i < nr_blocks; ++i) {
-		rc = send (fd, &blocks[i], sizeof blocks[i], 0);
-		if(rc != sizeof(blocks[i])) {
-			ERR("Could not send extent block");
-			ret = -errno;
-			goto done;
-		}
-	}
-done:
+	nbd_structured_reply_hdr(&reply, id, NBD_REPLY_TYPE_BLOCK_STATUS,
+				 sizeof(context_id) + blocks_len);
+	memcpy(p, &reply, sizeof(reply));
+	memcpy(p + sizeof(reply), &context_id, sizeof(context_id));
+	memcpy(p + sizeof(reply) + sizeof(context_id), blocks, blocks_len);
 	free(blocks);
-	return ret;
+
+	*buf = p;
+	return len;
 }
 
 td_nbdserver_req_t *
@@ -1112,6 +1098,8 @@ __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
 	td_nbdserver_client_t *client = token;
 	td_nbdserver_req_t *req = container_of(vreq, td_nbdserver_req_t, vreq);
 	tapdisk_extents_t* extents = (tapdisk_extents_t *)(vreq->data);
+	void *buf;
+	ssize_t len;
 
 	if (err) {
 		if (send_structured_reply_error(client->client_fd, req->id, err) < 0)
@@ -1123,7 +1111,12 @@ __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
 	if ((req->flags & NBD_CMD_FLAG_REQ_ONE) && extents->count > 1)
 		extents->count = 1;
 
-	send_structured_reply_block_status (client->client_fd, req->id, extents);
+	len = build_structured_reply_block_status(req->id, extents, &buf);
+	if (len < 0)
+		goto finish;
+	if (send_fully_or_fail(client->client_fd, buf, len) < 0)
+		ERR("Failed to send block status reply");
+	free(buf);
 
 finish:
 	free_extents(extents);
