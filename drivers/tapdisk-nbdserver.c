@@ -170,7 +170,7 @@ int recv_fully_or_fail(int f, void *buf, size_t len) {
 	return -err;
 }
 
-int send_fully_or_fail(int f, void *buf, size_t len) {
+int send_fully_or_fail(int f, const void *buf, size_t len) {
 	ssize_t res;
 	int err = 0;
 	while (len > 0) {
@@ -535,22 +535,16 @@ send_meta_context (int new_fd, uint32_t reply, uint32_t context_id, const char *
 	fixed_new_option_reply.replylen = htobe32 (sizeof context + namelen);
 	context.context_id = htobe32 (context_id);
 
-	int rc = send (new_fd, &fixed_new_option_reply, sizeof(fixed_new_option_reply), 0);
-	if(rc != sizeof(fixed_new_option_reply)) {
-		ERR("Failed to send new_option_reply, sent %d of %lu",
-		    rc, sizeof(fixed_new_option_reply));
+	if (send_fully_or_fail(new_fd, &fixed_new_option_reply, sizeof(fixed_new_option_reply)) < 0) {
+		ERR("Failed to send new_option_reply");
 		return -1;
 	}
-	rc = send (new_fd, &context, sizeof(context), 0);
-	if(rc != sizeof(context)) {
-		ERR("Failed to send context, sent %d of %lu",
-		    rc, sizeof(context));
+	if (send_fully_or_fail(new_fd, &context, sizeof(context)) < 0) {
+		ERR("Failed to send context");
 		return -1;
 	}
-	rc = send (new_fd, name, namelen, 0);
-	if(rc != namelen) {
-		ERR("Failed to send name, sent %d of %lu",
-		    rc, namelen);
+	if (send_fully_or_fail(new_fd, name, namelen) < 0) {
+		ERR("Failed to send name");
 		return -1;
 	}
 
@@ -736,9 +730,8 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 				bzero(&handshake_finish, sizeof handshake_finish);
 				handshake_finish.exportsize = htobe64(NBD_EXPORTSIZE(server));
 				handshake_finish.eflags = htobe16(NBD_FLAGS);
-				ssize_t len = no_zeroes ? 10 : sizeof(handshake_finish);
-				ssize_t sent = send (new_fd, &handshake_finish,len, 0);
-				if(sent != len) {
+				size_t len = no_zeroes ? 10 : sizeof(handshake_finish);
+				if (send_fully_or_fail(new_fd, &handshake_finish, len) < 0) {
 					ERR ("Failed to send handshake finish");
 					free(buf);
 					goto fail;
