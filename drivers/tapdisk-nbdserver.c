@@ -1097,29 +1097,28 @@ __tapdisk_nbdserver_block_status_cb(td_vbd_request_t *vreq, int err,
 {
 	td_nbdserver_client_t *client = token;
 	td_nbdserver_req_t *req = container_of(vreq, td_nbdserver_req_t, vreq);
-	tapdisk_extents_t* extents = (tapdisk_extents_t *)(vreq->data);
-	void *buf;
-	ssize_t len;
+	tapdisk_extents_t *extents = (tapdisk_extents_t *)(vreq->data);
+	void *buf = NULL;
+	ssize_t len = 0;
+
+	if (!err) {
+		/* With REQ_ONE, the reply must not hold more than one extent */
+		if ((req->flags & NBD_CMD_FLAG_REQ_ONE) && extents->count > 1)
+			extents->count = 1;
+
+		len = build_structured_reply_block_status(req->id, extents, &buf);
+		if (len < 0)
+			err = -ENOMEM;
+	}
+	free_extents(extents);
 
 	if (err) {
 		if (send_structured_reply_error(client->client_fd, req->id, err) < 0)
 			ERR("Failed to send block status error reply");
-		goto finish;
-	}
-
-	/* With REQ_ONE, the reply must not hold more than one extent */
-	if ((req->flags & NBD_CMD_FLAG_REQ_ONE) && extents->count > 1)
-		extents->count = 1;
-
-	len = build_structured_reply_block_status(req->id, extents, &buf);
-	if (len < 0)
-		goto finish;
-	if (send_fully_or_fail(client->client_fd, buf, len) < 0)
+	} else if (send_fully_or_fail(client->client_fd, buf, len) < 0)
 		ERR("Failed to send block status reply");
 	free(buf);
 
-finish:
-	free_extents(extents);
 	tapdisk_nbd_server_free_vreq(client, vreq, true);
 }
 
