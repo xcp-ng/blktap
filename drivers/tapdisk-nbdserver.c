@@ -297,6 +297,18 @@ tapdisk_nbdserver_errno(int error)
 	}
 }
 
+/* The header of the final chunk of a structured reply */
+static void
+nbd_structured_reply_hdr(struct nbd_structured_reply *reply, const char *id,
+			 uint16_t type, uint32_t length)
+{
+	reply->magic = htobe32(NBD_STRUCTURED_REPLY_MAGIC);
+	reply->flags = htobe16(NBD_REPLY_FLAG_DONE);
+	reply->type = htobe16(type);
+	memcpy(&reply->handle, id, sizeof(reply->handle));
+	reply->length = htobe32(length);
+}
+
 /* Send a final NBD_REPLY_TYPE_ERROR chunk, without a message */
 static int
 send_structured_reply_error(int fd, char *id, int error)
@@ -307,11 +319,8 @@ send_structured_reply_error(int fd, char *id, int error)
 		uint16_t msg_len;
 	} __attribute__((__packed__)) chunk;
 
-	chunk.reply.magic = htobe32(NBD_STRUCTURED_REPLY_MAGIC);
-	chunk.reply.flags = htobe16(NBD_REPLY_FLAG_DONE);
-	chunk.reply.type = htobe16(NBD_REPLY_TYPE_ERROR);
-	memcpy(&chunk.reply.handle, id, sizeof(chunk.reply.handle));
-	chunk.reply.length = htobe32(sizeof(chunk.error) + sizeof(chunk.msg_len));
+	nbd_structured_reply_hdr(&chunk.reply, id, NBD_REPLY_TYPE_ERROR,
+				 sizeof(chunk.error) + sizeof(chunk.msg_len));
 	chunk.error = htobe32(tapdisk_nbdserver_errno(error));
 	chunk.msg_len = 0;
 
