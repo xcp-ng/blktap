@@ -482,7 +482,7 @@ tapdisk_nbdserver_free_request(td_nbdserver_client_t *client,
 	pthread_mutex_lock(&client->mutex);
 	tapdisk_nbdserver_set_free_request(client, req);
 
-	if (unlikely(client->n_reqs_free == (client->n_reqs / 4))) {
+	if (unlikely(client->n_reqs_free == (client->n_reqs / 4)) && !client->paused) {
 		/* free requests, unmask the events */
 		tapdisk_server_mask_event(client->client_event_id, 0);
 	}
@@ -976,13 +976,6 @@ tapdisk_nbdserver_enable_client(td_nbdserver_client_t *client)
 		return client->client_event_id;
 	}
 
-	/*
-	 * Only after the handshake: an unpause enables the client again, maybe in
-	 * the middle of a write payload.
-	 */
-	if (client->conn_state == NBD_CONN_STATE_HSHK_START)
-		client->conn_state = NBD_CONN_STATE_BLOCK_REQ_RECV;
-
 	return client->client_event_id;
 }
 
@@ -1368,15 +1361,11 @@ __tapdisk_nbdserver_request_cb(td_vbd_request_t *vreq, int error,
 	tapdisk_nbdserver_tx_reply(client, req, sizeof(reply), data, len);
 }
 
-void
-tapdisk_nbdserver_handshake_cb(event_id_t id, char mode, void *data)
+static void
+tapdisk_nbdserver_handshake(td_nbdserver_client_t *client)
 {
 	uint32_t cflags = 0;
-	td_nbdserver_client_t *client = (td_nbdserver_client_t*)data;
-	td_nbdserver_t *server = client->server;
 	int fd = client->client_fd;
-
-	tapdisk_server_unregister_event(id);
 
 	if (recv_fully_or_fail(fd, &cflags, sizeof(cflags)) < 0) {
 		ERR("Could not receive client flags");
@@ -1389,23 +1378,16 @@ tapdisk_nbdserver_handshake_cb(event_id_t id, char mode, void *data)
 	/* Receive newstyle options. */
 	if (receive_newstyle_options(client, fd, no_zeroes) == -1) {
 		INFO("Option negotiation terminated");
-		/* The client aborted or failed the negotiation: do not enable it */
+		/* The client aborted or failed the negotiation */
 		goto fail;
 	}
 
-	INFO("About to enable client on fd %d", fd);
-	if (tapdisk_nbdserver_enable_client(client) < 0) {
-		ERR("Error enabling client");
-		goto fail;
-	}
-
+	INFO("Handshake done on fd %d", fd);
+	client->conn_state = NBD_CONN_STATE_BLOCK_REQ_RECV;
 	return;
 
 fail:
-	pthread_mutex_lock(&server->mutex);
-	tapdisk_nbdserver_free_client(client);
-	pthread_mutex_unlock(&server->mutex);
-	close(fd);
+	tapdisk_nbdserver_close_client(client);
 }
 
 int
@@ -1423,13 +1405,13 @@ tapdisk_nbdserver_new_protocol_handshake(td_nbdserver_client_t *client, int new_
 		return -1;
 	}
 	/* We may need to wait upto 40 seconds for a reply especially during
-	 * SXM contexts, so setup an event and return so that tapdisk is
-	 * reponsive during the interim */
-
-	tapdisk_server_register_event( SCHEDULER_POLL_READ_FD,
-				       new_fd, TV_ZERO,
-				       tapdisk_nbdserver_handshake_cb,
-				       client);
+	 * SXM contexts, so wait for it with the client event, and return so
+	 * that tapdisk is reponsive during the interim */
+	client->conn_state = NBD_CONN_STATE_HSHK_START;
+	if (tapdisk_nbdserver_enable_client(client) < 0) {
+		ERR("Error enabling client");
+		return -1;
+	}
 	return 0;
 }
 
@@ -1476,6 +1458,8 @@ tapdisk_nbdserver_newclient_fd_old(td_nbdserver_t *server, int new_fd)
 
 	INFO("Got an allocated client at %p", client);
 	client->client_fd = new_fd;
+	/* no handshake to receive in the oldstyle negotiation */
+	client->conn_state = NBD_CONN_STATE_BLOCK_REQ_RECV;
 
 	INFO("About to enable client on fd %d", client->client_fd);
 	if (tapdisk_nbdserver_enable_client(client) < 0) {
@@ -1628,6 +1612,9 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 	 * the client can send the next request before the previous reply.
 	 */
 	switch (client->conn_state) {
+	case NBD_CONN_STATE_HSHK_START:
+		tapdisk_nbdserver_handshake(client);
+		return;
 	case NBD_CONN_STATE_BLOCK_REQ_RECV:
 		break;
 	case NBD_CONN_STATE_BLOCK_CMD_WRITE_DATA:
@@ -1929,21 +1916,19 @@ tapdisk_nbdserver_pause(td_nbdserver_t *server, bool log)
 	pthread_mutex_lock(&server->mutex);
 	list_for_each_entry_safe(pos, q, &server->clients, clientlist){
 		if (pos->paused != 1 && pos->client_event_id >= 0) {
-			tapdisk_nbdserver_disable_client(pos);
+			pthread_mutex_lock(&pos->mutex);
+			tapdisk_server_mask_event(pos->client_event_id, 1);
 			pos->paused = 1;
+			pthread_mutex_unlock(&pos->mutex);
 		}
 	}
 	pthread_mutex_unlock(&server->mutex);
 
-	if (server->fdrecv_listening_event_id >= 0) {
-		tapdisk_server_unregister_event(server->fdrecv_listening_event_id);
-		server->fdrecv_listening_event_id = -1;
-	}
+	if (server->fdrecv_listening_event_id >= 0)
+		tapdisk_server_mask_event(server->fdrecv_listening_event_id, 1);
 
-	if (server->unix_listening_event_id >= 0) {
-		tapdisk_server_unregister_event(server->unix_listening_event_id);
-		server->unix_listening_event_id = -1;
-	}
+	if (server->unix_listening_event_id >= 0)
+		tapdisk_server_mask_event(server->unix_listening_event_id, 1);
 }
 
 static int
@@ -1953,8 +1938,9 @@ tapdisk_nbdserver_unpause_fdrecv(td_nbdserver_t *server)
 
 	ASSERT(server);
 
-	if (server->fdrecv_listening_event_id < 0
-			&& server->fdrecv_listening_fd >= 0) {
+	if (server->fdrecv_listening_event_id >= 0)
+		tapdisk_server_mask_event(server->fdrecv_listening_event_id, 0);
+	else if (server->fdrecv_listening_fd >= 0) {
 		INFO("registering for fdrecv_listening_fd");
 		server->fdrecv_listening_event_id =
 			tapdisk_server_register_event(SCHEDULER_POLL_READ_FD,
@@ -1977,8 +1963,9 @@ tapdisk_nbdserver_unpause_unix(td_nbdserver_t *server)
 
 	ASSERT(server);
 
-	if (server->unix_listening_event_id < 0
-			&& server->unix_listening_fd >= 0) {
+	if (server->unix_listening_event_id >= 0)
+		tapdisk_server_mask_event(server->unix_listening_event_id, 0);
+	else if (server->unix_listening_fd >= 0) {
 		INFO("registering for unix_listening_fd");
 		server->unix_listening_event_id =
 			tapdisk_server_register_event(SCHEDULER_POLL_READ_FD,
@@ -2169,20 +2156,11 @@ tapdisk_nbdserver_unpause(td_nbdserver_t *server)
 	pthread_mutex_lock(&server->mutex);
 	list_for_each_entry_safe(pos, q, &server->clients, clientlist){
 		if (pos->paused == 1) {
-			if((err = tapdisk_nbdserver_enable_client(pos)) < 0) {
-				pthread_mutex_unlock(&server->mutex);
-				ERR("Failed to enable nbd client after pause");
-				return err;
-			}
-			pos->paused = 0;
-			/*
-			 * Its requests may all still wait for their replies to be
-			 * sent: keep it masked until one is free, as
-			 * tapdisk_nbdserver_alloc_request() did.
-			 */
 			pthread_mutex_lock(&pos->mutex);
-			if (pos->n_reqs_free == 0)
-				tapdisk_server_mask_event(pos->client_event_id, 1);
+			pos->paused = 0;
+			/* still masked if it has no free request: see free_request */
+			if (pos->n_reqs_free > 0)
+				tapdisk_server_mask_event(pos->client_event_id, 0);
 			pthread_mutex_unlock(&pos->mutex);
 		}
 	}
