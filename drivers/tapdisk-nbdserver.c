@@ -815,9 +815,8 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 				INFO("Processing NBD_OPT_ABORT");
 				/* Failure of this is irrelevant */
 				send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK);
-				/* There will be nothing after this */
-				goto done;
-				break;
+				/* There will be nothing after this: close the connection */
+				goto fail;
 			case NBD_OPT_LIST:
 				INFO("Processing NBD_OPT_LIST('%s')",NBD_FIXED_SINGLE_EXPORT);
 				if (send_nbd_rep_server(new_fd, NBD_FIXED_SINGLE_EXPORT, strlen(NBD_FIXED_SINGLE_EXPORT)))
