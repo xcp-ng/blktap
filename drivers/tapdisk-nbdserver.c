@@ -1482,6 +1482,19 @@ fail:
 }
 
 void
+tapdisk_nbdserver_set_info(td_nbdserver_t *server, const td_disk_info_t *info)
+{
+	ASSERT(server);
+	ASSERT(info);
+
+	if (server->info.size != info->size)
+		INFO("NBD server %p: export size %"PRIu64" -> %"PRIu64" sectors",
+		     server, (uint64_t)server->info.size, (uint64_t)info->size);
+
+	server->info = *info;
+}
+
+void
 tapdisk_nbdserver_pause(td_nbdserver_t *server, bool log)
 {
 	struct td_nbdserver_client *pos, *q;

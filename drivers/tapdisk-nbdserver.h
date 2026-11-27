@@ -173,6 +173,13 @@ void tapdisk_nbdserver_pause(td_nbdserver_t *, bool log);
 int tapdisk_nbdserver_unpause(td_nbdserver_t *);
 
 /**
+ * Update the disk characteristics advertised to new NBD clients,
+ * e.g. after a live resize. Clients already connected keep the size they
+ * got in the handshake: NBD can't renegotiate it.
+ */
+void tapdisk_nbdserver_set_info(td_nbdserver_t *, const td_disk_info_t *);
+
+/**
  * Callback to be executed when the client socket becomes ready. It is the core
  * NBD server function that deals with NBD client requests (e.g. I/O read,
  * I/O write, disconnect, etc.).
