@@ -751,12 +751,83 @@ out:
 	return err;
 }
 
+struct vhd_util_check_block {
+	uint32_t                         off;
+	uint32_t                         blk;
+};
+
+static int
+vhd_util_check_block_cmp(const void *a, const void *b)
+{
+	const struct vhd_util_check_block *x = a, *y = b;
+
+	if (x->off != y->off)
+		return x->off < y->off ? -1 : 1;
+	if (x->blk != y->blk)
+		return x->blk < y->blk ? -1 : 1;
+	return 0;
+}
+
+/*
+ * Two blocks overlap when their offsets are less than a block apart. Once
+ * the offsets are sorted, any such pair implies one between neighbours, so
+ * comparing each block with the next one is enough.
+ */
+static int
+vhd_util_check_bat_overlap(vhd_context_t *vhd, uint64_t vhd_blks,
+			   uint32_t block_size)
+{
+	struct vhd_util_check_block *blocks;
+	uint64_t i, n;
+	int err;
+
+	if (!vhd_blks)
+		return 0;
+
+	blocks = malloc(vhd_blks * sizeof(*blocks));
+	if (!blocks) {
+		printf("error allocating block list\n");
+		return -ENOMEM;
+	}
+
+	n = 0;
+	for (i = 0; i < vhd_blks; i++) {
+		if (vhd->bat.bat[i] == DD_BLK_UNUSED)
+			continue;
+		blocks[n].off = vhd->bat.bat[i];
+		blocks[n].blk = i;
+		n++;
+	}
+
+	qsort(blocks, n, sizeof(*blocks), vhd_util_check_block_cmp);
+
+	err = 0;
+	for (i = 1; i < n; i++) {
+		struct vhd_util_check_block *a = &blocks[i - 1], *b = &blocks[i];
+
+		if (b->off - a->off < block_size) {
+			if (a->blk > b->blk) {
+				a = &blocks[i];
+				b = &blocks[i - 1];
+			}
+			printf("block %u (offset 0x%x) clobbers "
+			       "block %u (offset 0x%x)\n",
+			       a->blk, a->off, b->blk, b->off);
+			err = -EINVAL;
+			break;
+		}
+	}
+
+	free(blocks);
+	return err;
+}
+
 static int
 vhd_util_check_bat(struct vhd_util_check_ctx *ctx, vhd_context_t *vhd)
 {
 	off64_t eof, eoh;
 	uint64_t vhd_blks;
-	int i, j, err, block_size;
+	int i, err, block_size;
 
 	if (ctx->opts.collect_stats) {
 		err = vhd_util_check_stats_alloc_one(ctx, vhd);
@@ -810,6 +881,12 @@ vhd_util_check_bat(struct vhd_util_check_ctx *ctx, vhd_context_t *vhd)
 		return -EINVAL;
 	}
 
+	if (!ctx->opts.no_check_bat) {
+		err = vhd_util_check_bat_overlap(vhd, vhd_blks, block_size);
+		if (err)
+			return err;
+	}
+
 	for (i = 0; i < vhd_blks; i++) {
 		uint32_t off = vhd->bat.bat[i];
 		if (off == DD_BLK_UNUSED)
@@ -828,36 +905,6 @@ vhd_util_check_bat(struct vhd_util_check_ctx *ctx, vhd_context_t *vhd)
 				printf("block %d (offset 0x%x) clobbers "
 				       "footer\n", i, off);
 				return -EINVAL;
-			}
-		}
-
-		if (ctx->opts.no_check_bat)
-			continue;
-
-		for (j = 0; j < vhd_blks; j++) {
-			uint32_t joff = vhd->bat.bat[j];
-
-			if (i == j)
-				continue;
-
-			if (joff == DD_BLK_UNUSED)
-				continue;
-
-			if (off == joff)
-				err = -EINVAL;
-
-			if (off > joff && off < joff + block_size)
-				err = -EINVAL;
-
-			if (off + block_size > joff &&
-			    off + block_size < joff + block_size)
-				err = -EINVAL;
-
-			if (err) {
-				printf("block %d (offset 0x%x) clobbers "
-				       "block %d (offset 0x%x)\n",
-				       i, off, j, joff);
-				return err;
 			}
 		}
 
