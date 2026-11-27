@@ -1050,6 +1050,11 @@ tapdisk_vbd_resume(td_vbd_t *vbd, const char *name, td_err *error)
 			DPRINTF("disk size increased: %"PRIu64" -> %"PRIu64" sectors\n",
 				(uint64_t)vbd->disk_info.size, (uint64_t)disk_info.size);
 		vbd->disk_info = disk_info;
+		/* New NBD clients must be given the new export size */
+		if (vbd->nbdserver)
+			tapdisk_nbdserver_set_info(vbd->nbdserver, &disk_info);
+		if (vbd->nbdserver_new)
+			tapdisk_nbdserver_set_info(vbd->nbdserver_new, &disk_info);
 	}
 resume_failed:
 	if (err) {

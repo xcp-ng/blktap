@@ -72,8 +72,10 @@ static const struct CMUnitTest tapdisk_block_log_tests[] = {
 
 void test_nbdserver_new_protocol_handshake(void **state);
 void test_nbdserver_new_protocol_handshake_send_fails(void **state);
+void test_nbdserver_set_info(void **state);
 static const struct CMUnitTest tapdisk_nbdserver_tests[] = {
-	cmocka_unit_test(test_nbdserver_new_protocol_handshake)
+	cmocka_unit_test(test_nbdserver_new_protocol_handshake),
+	cmocka_unit_test(test_nbdserver_set_info)
 };
 
 void test_scheduler_set_max_timeout(void **state);
