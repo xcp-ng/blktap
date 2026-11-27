@@ -1070,15 +1070,6 @@ tapdisk_nbdserver_free_client(td_nbdserver_client_t *client)
 		client->dead = true;
 }
 
-static void
-*get_in_addr(struct sockaddr_storage *ss)
-{
-	if (ss->ss_family == AF_INET)
-		return &(((struct sockaddr_in*)ss)->sin_addr);
-
-	return &(((struct sockaddr_in6*)ss)->sin6_addr);
-}
-
 static void tapdisk_nbd_server_free_vreq(
 	td_nbdserver_client_t *client, td_vbd_request_t *vreq, bool free_client_if_dead)
 {
@@ -1748,6 +1739,17 @@ tapdisk_nbdserver_fdreceiver_cb(int fd, char *msg, void *data)
 	tapdisk_nbdserver_newclient_fd(server, fd, server->style);
 }
 
+#ifdef NBDSERVER_INET_SUPPORT
+
+static void
+*get_in_addr(struct sockaddr_storage *ss)
+{
+	if (ss->ss_family == AF_INET)
+		return &(((struct sockaddr_in*)ss)->sin_addr);
+
+	return &(((struct sockaddr_in6*)ss)->sin6_addr);
+}
+
 static void
 tapdisk_nbdserver_newclient(event_id_t id, char mode, void *data)
 {
@@ -1778,6 +1780,8 @@ tapdisk_nbdserver_newclient(event_id_t id, char mode, void *data)
 
 	tapdisk_nbdserver_newclient_fd(server, new_fd, server->style);
 }
+
+#endif // NBDSERVER_INET_SUPPORT
 
 static void
 tapdisk_nbdserver_newclient_unix(event_id_t id, char mode, void *data)
@@ -1913,6 +1917,8 @@ tapdisk_nbdserver_pause(td_nbdserver_t *server, bool log)
 		tapdisk_server_mask_event(server->unix_listening_event_id, 1);
 }
 
+#ifdef NBDSERVER_INET_SUPPORT
+
 static int
 tapdisk_nbdserver_unpause_fdrecv(td_nbdserver_t *server)
 {
@@ -1937,6 +1943,8 @@ tapdisk_nbdserver_unpause_fdrecv(td_nbdserver_t *server)
 
 	return err;
 }
+
+#endif // NBDSERVER_INET_SUPPORT
 
 static int
 tapdisk_nbdserver_unpause_unix(td_nbdserver_t *server)
@@ -1964,6 +1972,8 @@ tapdisk_nbdserver_unpause_unix(td_nbdserver_t *server)
 
 	return err;
 }
+
+#ifdef NBDSERVER_INET_SUPPORT
 
 int
 tapdisk_nbdserver_listen_inet(td_nbdserver_t *server, const int port)
@@ -2051,6 +2061,8 @@ out:
 	}
 	return err;
 }
+
+#endif // NBDSERVER_INET_SUPPORT
 
 int
 tapdisk_nbdserver_listen_unix(td_nbdserver_t *server)
@@ -2147,11 +2159,11 @@ tapdisk_nbdserver_unpause(td_nbdserver_t *server)
 		}
 	}
 	pthread_mutex_unlock(&server->mutex);
-
+#ifdef NBDSERVER_INET_SUPPORT
 	err = tapdisk_nbdserver_unpause_fdrecv(server);
 	if (err)
 		return err;
-
+#endif
 	err = tapdisk_nbdserver_unpause_unix(server);
 	if (err)
 		return err;
