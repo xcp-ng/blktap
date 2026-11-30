@@ -634,46 +634,47 @@ send_meta_context (int new_fd, uint32_t reply, uint32_t context_id, const char *
  * We cheat outrageously here, by accepting whatever exportname the client provides as meaning they
  * want our single fixed export (because it's all we have).
  *
+ * The payload, already received, is the export name length, the export name,
+ * the number of info requests and the requests: these lengths come from the
+ * client and are checked against the option length. Returns -1 on failure, -2
+ * if the payload is malformed.
  */
 int
-send_nbd_opt_infogo(int fd, td_nbdserver_t *server, int option)
+send_nbd_opt_infogo(int fd, td_nbdserver_t *server, int option, const char *buf, uint32_t len)
 {
-	uint32_t exportnamelen;
+	uint32_t pos = 0, exportnamelen;
 	uint16_t nrInfoReq;
-	char *exportname = NULL;
 
-	if (recv_fully_or_fail(fd, &exportnamelen, sizeof(exportnamelen)) < 0)
-		goto fail;
+	if (len - pos < sizeof(exportnamelen))
+		return -2;
+	memcpy(&exportnamelen, &buf[pos], sizeof(exportnamelen));
 	exportnamelen = be32toh(exportnamelen);
+	pos += sizeof(exportnamelen);
 
 	if (exportnamelen > MAX_NBD_EXPORT_NAME_LEN) {
 		ERR("Received %u as export name length which exceeds the maximum of %u",
 			exportnamelen, MAX_NBD_EXPORT_NAME_LEN);
-		goto fail;
+		return -1;
 	}
+	if (exportnamelen > len - pos)
+		return -2;
+	INFO("Exportname %.*s", (int)exportnamelen, &buf[pos]);
+	pos += exportnamelen;
 
-	exportname = malloc(exportnamelen + 1);
-	if (exportname == NULL) {
-		ERR("Could not malloc space for export name");
-		goto fail;
-	}
-	if (recv_fully_or_fail(fd, exportname, exportnamelen) < 0)
-		goto fail1;
-	exportname[exportnamelen] = '\0';
-	INFO("Exportname %s", exportname);
-
-	if (recv_fully_or_fail(fd, &nrInfoReq, sizeof(nrInfoReq)) < 0)
-		goto fail1;
-
+	if (len - pos < sizeof(nrInfoReq))
+		return -2;
+	memcpy(&nrInfoReq, &buf[pos], sizeof(nrInfoReq));
 	nrInfoReq = be16toh(nrInfoReq);
+	pos += sizeof(nrInfoReq);
 	INFO("nrInfoReq is %d", nrInfoReq);
 
+	if (len - pos != nrInfoReq * sizeof(uint16_t))
+		return -2;
 	while(nrInfoReq--) {
 		uint16_t request;
-		if (recv_fully_or_fail(fd, &request, sizeof(request)) < 0) {
-			ERR("Failed to read NBD_INFO");
-			goto fail1;
-		}
+
+		memcpy(&request, &buf[pos], sizeof(request));
+		pos += sizeof(request);
 		request = be16toh(request);
 		INFO("Client requested NBD_INFO %u", request);
 	}
@@ -681,7 +682,7 @@ send_nbd_opt_infogo(int fd, td_nbdserver_t *server, int option)
 	/* Always send NBD_INFO_EXPORT*/
 	if (send_info_export(fd, option, NBD_REP_INFO, NBD_INFO_EXPORT, NBD_EXPORTSIZE(server), NBD_FLAGS)){
 		ERR("Could not send reply info export");
-		goto fail1;
+		return -1;
 	}
 
 	if (send_info_block_size(fd, option, NBD_REP_INFO, NBD_INFO_BLOCK_SIZE,
@@ -689,27 +690,14 @@ send_nbd_opt_infogo(int fd, td_nbdserver_t *server, int option)
 				 NBD_INFO_BLOCK_SIZE_PREF,
 				 NBD_INFO_BLOCK_SIZE_MAX)) {
 		ERR("Could not send reply info block size");
-		goto fail1;
+		return -1;
 	}
 
 	if (send_fixed_option_reply(fd, option, NBD_REP_ACK)) {
 		ERR("Could not send new style option reply");
-		goto fail1;
+		return -1;
 	}
-	free(exportname);
 	return 0;
-
-fail1:
-	free(exportname);
-fail:
-	return -1;
-}
-
-
-static int
-receive_info(int fd, char* buf, int size)
-{
-	return recv_fully_or_fail(fd, buf, size);
 }
 
 /*
@@ -762,160 +750,171 @@ parse_meta_context_option(const char *buf, uint32_t len, bool *base_allocation)
 	return 0;
 }
 
+/* what to do after an option of the handshake */
+#define NBD_HSHK_NEXT_OPTION    0
+#define NBD_HSHK_TRANSMISSION   1
+#define NBD_HSHK_CLOSE          2
+
+/*
+ * Processes an option of the handshake, already received with its payload of
+ * opt_len bytes in buf. Returns NBD_HSHK_NEXT_OPTION, NBD_HSHK_TRANSMISSION,
+ * NBD_HSHK_CLOSE once its replies are sent, or -1 to close the connection at once.
+ */
 static int
-receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zeroes)
+process_newstyle_option(td_nbdserver_client_t *client, int new_fd, uint32_t opt_code,
+			const char *buf, uint32_t opt_len)
+{
+	struct nbd_export_name_option_reply handshake_finish;
+	td_nbdserver_t *server = client->server;
+	int rc;
+
+	switch (opt_code) {
+		case NBD_OPT_EXPORT_NAME:
+		{
+			INFO("Processing NBD_OPT_EXPORT_NAME");
+			INFO("Exportname %.*s", (int)opt_len, buf);
+
+			bzero(&handshake_finish, sizeof handshake_finish);
+			handshake_finish.exportsize = htobe64(NBD_EXPORTSIZE(server));
+			handshake_finish.eflags = htobe16(NBD_FLAGS);
+
+			size_t len = client->no_zeroes ? 10 : sizeof(handshake_finish);
+			if (send_fully_or_fail(new_fd, &handshake_finish, len) < 0) {
+				ERR ("Failed to send handshake finish");
+				return -1;
+			}
+			/* Immediately enter data transfer */
+			return NBD_HSHK_TRANSMISSION;
+		}
+		case NBD_OPT_ABORT:
+			INFO("Processing NBD_OPT_ABORT");
+			/* Failure of this is irrelevant */
+			send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK);
+			/* There will be nothing after this: close the connection */
+			return NBD_HSHK_CLOSE;
+		case NBD_OPT_LIST:
+			INFO("Processing NBD_OPT_LIST('%s')",NBD_FIXED_SINGLE_EXPORT);
+			if (send_nbd_rep_server(new_fd, NBD_FIXED_SINGLE_EXPORT, strlen(NBD_FIXED_SINGLE_EXPORT)))
+				return -1;
+			if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK))
+				return -1;
+			break;
+		case NBD_OPT_STARTTLS:
+			ERR("NBD_OPT_STARTTLS: not implemented");
+			if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_UNSUP))
+				return -1;
+			break;
+		case NBD_OPT_INFO:
+		case NBD_OPT_GO:
+			INFO("Processing %s", opt_code == NBD_OPT_GO ? "NBD_OPT_GO" : "NBD_OPT_INFO");
+			rc = send_nbd_opt_infogo(new_fd, server, opt_code, buf, opt_len);
+			if (rc == -2) {
+				ERR("Invalid %s payload", opt_code == NBD_OPT_GO ? "NBD_OPT_GO" : "NBD_OPT_INFO");
+				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_INVALID))
+					return -1;
+				break;
+			}
+			if (rc < 0)
+				return -1;
+			/* Immediately enter data transfer */
+			if (opt_code == NBD_OPT_GO)
+				return NBD_HSHK_TRANSMISSION;
+			break;
+		case NBD_OPT_STRUCTURED_REPLY:
+			INFO("Processing NBD_OPT_STRUCTURED_REPLY");
+			if (opt_len != 0) {
+				send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_INVALID);
+				return NBD_HSHK_CLOSE;
+			}
+
+			if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK) == -1)
+				return -1;
+
+			client->structured_reply = true;
+			break;
+		case NBD_OPT_LIST_META_CONTEXT:
+			INFO("NBD_OPT_LIST_META_CONTEXT: not implemented");
+			/* We may not support the option, but its payload is already discarded */
+			if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_UNSUP))
+				return -1;
+			break;
+		case NBD_OPT_SET_META_CONTEXT:
+		{
+			bool base_allocation;
+
+			INFO("Processing NBD_OPT_SET_META_CONTEXT");
+			if (parse_meta_context_option(buf, opt_len, &base_allocation) < 0) {
+				ERR("Invalid NBD_OPT_SET_META_CONTEXT payload");
+				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_INVALID))
+					return -1;
+				break;
+			}
+
+			if (base_allocation &&
+			    send_meta_context (new_fd, NBD_REP_META_CONTEXT, 1, "base:allocation") != 0)
+				return -1;
+			if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK) == -1)
+				return -1;
+		}
+		break;
+		default:
+			ERR("Unsupported NBD option %" PRIu32, opt_code);
+			return -1;
+	}
+
+	return NBD_HSHK_NEXT_OPTION;
+}
+
+/*
+ * Receives the options of the handshake, each one with its whole payload, and
+ * processes them up to the transmission. Returns 0 then, -1 to close the
+ * connection.
+ */
+static int
+receive_newstyle_options(td_nbdserver_client_t *client, int new_fd)
 {
 	struct nbd_new_option n_option;
 	size_t n_options;
 	uint32_t opt_code;
 	uint32_t opt_len;
-	struct nbd_export_name_option_reply handshake_finish;
-	td_nbdserver_t *server = client->server;
+	char *buf;
+	int rc;
 
 	for (n_options = 0; n_options < MAX_OPTIONS; n_options++) {
-		if(receive_info(new_fd, (char *)&n_option, sizeof(n_option)) < 0)
-			goto fail;
+		if (recv_fully_or_fail(new_fd, &n_option, sizeof(n_option)) < 0)
+			return -1;
 
 		if (NBD_OPT_MAGIC != be64toh(n_option.version)) {
 			ERR("Bad NBD option version %" PRIx64 ", expected %" PRIx64,
 				be64toh(n_option.version), NBD_OPT_MAGIC);
-			goto fail;
+			return -1;
 		}
 		opt_len = be32toh(n_option.optlen);
 		if (opt_len > MAX_REQUEST_SIZE) {
 			ERR ("NBD optlen to big (%" PRIu32 ")", opt_len);
-			goto fail;
+			return -1;
 		}
 		opt_code = be32toh (n_option.option);
 
-		switch (opt_code) {
-			case NBD_OPT_EXPORT_NAME:
-			{
-				char *buf = NULL;
-
-				INFO("Processing NBD_OPT_EXPORT_NAME");
-				if (!(buf = malloc(opt_len + 1))) {
-					ERR("malloc fail");
-					goto fail;
-				}
-				if(receive_info(new_fd, (char *)buf, opt_len) < 0) {
-					ERR ("Failed to received data for NBD_OPT_EXPORT_NAME");
-					free(buf);
-					goto fail;
-				}
-				buf[opt_len] = '\0';
-				INFO("Exportname %s", buf);
-
-				bzero(&handshake_finish, sizeof handshake_finish);
-				handshake_finish.exportsize = htobe64(NBD_EXPORTSIZE(server));
-				handshake_finish.eflags = htobe16(NBD_FLAGS);
-
-				size_t len = no_zeroes ? 10 : sizeof(handshake_finish);
-				if (send_fully_or_fail(new_fd, &handshake_finish, len) < 0) {
-					ERR ("Failed to send handshake finish");
-					free(buf);
-					goto fail;
-				}
-				/* Immediately enter data transfer */
-				free(buf);
-				goto done;
-			}
-			break;
-			case NBD_OPT_ABORT:
-				INFO("Processing NBD_OPT_ABORT");
-				/* Failure of this is irrelevant */
-				send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK);
-				/* There will be nothing after this: close the connection */
-				goto fail;
-			case NBD_OPT_LIST:
-				INFO("Processing NBD_OPT_LIST('%s')",NBD_FIXED_SINGLE_EXPORT);
-				if (send_nbd_rep_server(new_fd, NBD_FIXED_SINGLE_EXPORT, strlen(NBD_FIXED_SINGLE_EXPORT)))
-					goto fail;
-				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK))
-					goto fail;
-				break;
-			case NBD_OPT_STARTTLS:
-				ERR("NBD_OPT_STARTTLS: not implemented");
-				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_UNSUP))
-					goto fail;
-				break;
-			case NBD_OPT_INFO:
-				INFO("Processing NBD_OPT_INFO");
-				if (send_nbd_opt_infogo(new_fd, server, NBD_OPT_INFO))
-					goto fail;
-				break;
-			case NBD_OPT_GO:
-				INFO("Processing NBD_OPT_GO");
-				if (send_nbd_opt_infogo(new_fd, server, NBD_OPT_GO))
-					goto fail;
-				/* Immediately enter data transfer */
-				goto done;
-				break;
-			case NBD_OPT_STRUCTURED_REPLY:
-				INFO("Processing NBD_OPT_STRUCTURED_REPLY");
-				if (opt_len != 0) {
-					send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_INVALID);
-					goto fail;
-				}
-
-				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK) == -1)
-					goto fail;
-
-				client->structured_reply = true;
-				break;
-			case NBD_OPT_LIST_META_CONTEXT:
-			{
-				char *buf = NULL;
-				INFO("NBD_OPT_LIST_META_CONTEXT: not implemented");
-				/* We may not support the option, but we still need to read and discard it */
-				if (!(buf=malloc(opt_len + 1))) { ERR("malloc fail"); goto fail; }
-				receive_info(new_fd, (char *)buf, opt_len);
-				free(buf); /* Don't care about the contents */
-				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_UNSUP)) goto fail;
-			}
-			break;
-			case NBD_OPT_SET_META_CONTEXT:
-			{
-				char *buf = NULL;
-				bool base_allocation;
-
-				INFO("Processing NBD_OPT_SET_META_CONTEXT");
-				if (!(buf=malloc(opt_len + 1))) { ERR("malloc fail"); goto fail; }
-				if (recv_fully_or_fail(new_fd, buf, opt_len) < 0) {
-					free(buf);
-					goto fail;
-				}
-
-				if (parse_meta_context_option(buf, opt_len, &base_allocation) < 0) {
-					ERR("Invalid NBD_OPT_SET_META_CONTEXT payload");
-					free(buf);
-					if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ERR_INVALID))
-						goto fail;
-					break;
-				}
-				free(buf);
-
-				if (base_allocation &&
-				    send_meta_context (new_fd, NBD_REP_META_CONTEXT, 1, "base:allocation") != 0)
-					goto fail;
-				if (send_fixed_option_reply(new_fd, opt_code, NBD_REP_ACK) == -1)
-					goto fail;
-			}
-			break;
-			default:
-				goto fail;
+		buf = NULL;
+		if (opt_len && !(buf = malloc(opt_len))) {
+			ERR("malloc fail");
+			return -1;
 		}
+		if (recv_fully_or_fail(new_fd, buf, opt_len) < 0) {
+			free(buf);
+			return -1;
+		}
+
+		rc = process_newstyle_option(client, new_fd, opt_code, buf, opt_len);
+		free(buf);
+		if (rc == NBD_HSHK_TRANSMISSION)
+			return 0;
+		if (rc != NBD_HSHK_NEXT_OPTION)
+			return -1;
 	}
 
-	if (n_options >= MAX_OPTIONS) {
-		ERR("Max number of nbd options exceeded (%d)", MAX_OPTIONS);
-		goto fail;
-	}
-
-done:
-	return 0;
-
-fail:
+	ERR("Max number of nbd options exceeded (%d)", MAX_OPTIONS);
 	return -1;
 }
 
@@ -1374,10 +1373,10 @@ tapdisk_nbdserver_handshake(td_nbdserver_client_t *client)
 	}
 
 	cflags = be32toh (cflags);
-	bool no_zeroes = (NBD_FLAG_NO_ZEROES & cflags) != 0;
+	client->no_zeroes = (NBD_FLAG_NO_ZEROES & cflags) != 0;
 
 	/* Receive newstyle options. */
-	if (receive_newstyle_options(client, fd, no_zeroes) == -1) {
+	if (receive_newstyle_options(client, fd) == -1) {
 		INFO("Option negotiation terminated");
 		/* The client aborted or failed the negotiation */
 		goto fail;
