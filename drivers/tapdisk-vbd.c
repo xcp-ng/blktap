@@ -2050,37 +2050,47 @@ tapdisk_vbd_start_nbdservers(td_vbd_t *vbd)
 	int err;
 
 	err = tapdisk_vbd_get_disk_info(vbd, &info);
-
 	if (err)
 		return err;
 
 	vbd->nbdserver = tapdisk_nbdserver_alloc(vbd, info, TAPDISK_NBD_PROTOCOL_OLD);
 	if (!vbd->nbdserver) {
 		EPRINTF("Error starting nbd server");
-		return -1;
+		goto fail_alloc;
 	}
 	err = tapdisk_nbdserver_listen_unix(vbd->nbdserver);
 	if (err) {
-		tapdisk_nbdserver_free(vbd->nbdserver);
 		EPRINTF("failed to listen on the UNIX domain socket: %s\n",
 				strerror(-err));
-		return err;
+		goto fail;
 	}
 
 	vbd->nbdserver_new = tapdisk_nbdserver_alloc(vbd, info, TAPDISK_NBD_PROTOCOL_NEW);
 	if (!vbd->nbdserver_new) {
 		EPRINTF("Error starting new-style nbd server");
-		return -1;
+		goto fail_alloc;
 	}
 	err = tapdisk_nbdserver_listen_unix(vbd->nbdserver_new);
 	if (err) {
-		tapdisk_nbdserver_free(vbd->nbdserver_new);
 		EPRINTF("failed to listen on the UNIX domain socket: %s\n",
 				strerror(-err));
-		return err;
+		goto fail;
 	}
 
 	return 0;
+
+fail_alloc:
+	err = -1;
+fail:
+	if (vbd->nbdserver_new) {
+		tapdisk_nbdserver_free(vbd->nbdserver_new);
+		vbd->nbdserver_new = NULL;
+	}
+	if (vbd->nbdserver) {
+		tapdisk_nbdserver_free(vbd->nbdserver);
+		vbd->nbdserver = NULL;
+	}
+	return err;
 }
 
 
