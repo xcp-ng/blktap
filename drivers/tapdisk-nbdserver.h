@@ -38,6 +38,7 @@ typedef struct td_nbdserver_client td_nbdserver_client_t;
 #include "blktap2.h"
 #include "tapdisk-vbd.h"
 #include "list.h"
+#include "tapdisk-protocol-new.h"
 #include <sys/un.h>
 #include <stdbool.h>
 
@@ -153,6 +154,24 @@ struct td_nbdserver_client {
 
 	/* the client asked for no zeroes in the reply to NBD_OPT_EXPORT_NAME */
 	bool                    no_zeroes;
+
+	/*
+	 * Handshake, received without blocking like the requests: the client
+	 * flags, then each option header and its payload, and the bytes of the
+	 * current one received so far.
+	 */
+	union {
+		uint32_t                cflags;
+		struct nbd_new_option   opt;
+	}                       hs_hdr;
+	size_t                  hs_got;
+	char                   *hs_payload;
+	int                     hs_n_options;
+
+	/* handshake replies not sent yet: sent before the transmission replies */
+	char                   *hs_out;
+	size_t                  hs_out_len;
+	size_t                  hs_out_sent;
 
 	int                     max_used_reqs;
 
