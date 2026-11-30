@@ -151,6 +151,9 @@ struct td_nbdserver_client {
 	 */
 	bool                    structured_reply;
 
+	/* the client asked for no zeroes in the reply to NBD_OPT_EXPORT_NAME */
+	bool                    no_zeroes;
+
 	int                     max_used_reqs;
 
 	/**
