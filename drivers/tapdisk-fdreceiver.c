@@ -70,7 +70,7 @@ td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 	iobuf = malloc(numbytes);
 	if (!iobuf) {
 		ERROR("Failed to allocate iobuf");
-		return;
+		goto fail;
 	}
 	bzero(iobuf, numbytes);
 
@@ -86,10 +86,9 @@ td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 	msg.msg_controllen = sizeof(buf);
 
 	ret = recvmsg(fdreceiver->client_fd, &msg, cv_flags);
-
 	if (ret == -1) {
 		ERROR("Failed to receive the message: %d", ret);
-		goto out;
+		goto fail;
 	}
 
 	if (ret > 0 && msg.msg_controllen > 0) {
@@ -124,6 +123,16 @@ td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 	if (fd >= 0) {
 		fdreceiver->callback(fd, iobuf, fdreceiver->callback_data);
 	}
+
+	goto out;
+
+fail:
+	if (fdreceiver->client_event_id >= 0) {
+		tapdisk_server_unregister_event(fdreceiver->client_event_id);
+		fdreceiver->client_event_id = -1;
+	}
+	close(fdreceiver->client_fd);
+	fdreceiver->client_fd = -1;
 out:
 	free(iobuf);
 }
