@@ -34,6 +34,7 @@
 #include <cmocka.h>
 #include <cmocka-compat.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 
 #include "test-suites.h"
 #include "tapdisk.h"
@@ -54,13 +55,6 @@ test_nbdserver_new_protocol_handshake(void **state)
 	handshake.version = htobe64 (NBD_OPT_MAGIC);
 	handshake.gflags = htobe16 (gflags);
 
-	/* Check input to send */
-	expect_memory(__wrap_send, buf, &handshake, sizeof(handshake));
-	expect_int_value(__wrap_send, fd, new_fd);
-	expect_uint_value(__wrap_send, size, sizeof(handshake));
-	expect_int_value(__wrap_send, flags, 0);
-	will_return(__wrap_send, sizeof(handshake));
-
 	bzero(&client, sizeof(client));
 	client.server = &server;
 	client.client_fd = new_fd;
@@ -68,4 +62,9 @@ test_nbdserver_new_protocol_handshake(void **state)
 	/* no event registered here: the caller enables the client */
 	int err = tapdisk_nbdserver_new_protocol_handshake(&client, new_fd);
 	assert_int_equal(err, 0);
+
+	/* The greeting is queued, to be sent without blocking */
+	assert_int_equal(client.hs_out_len, sizeof(handshake));
+	assert_memory_equal(client.hs_out, &handshake, sizeof(handshake));
+	free(client.hs_out);
 }
