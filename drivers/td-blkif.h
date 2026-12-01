@@ -399,4 +399,11 @@ bool
 tapdisk_xenblkif_barrier_should_complete(
 		const struct td_xenblkif * const blkif);
 
+/**
+ * Tells whether the flush issued to make a barrier durable is still in
+ * flight. The image must not be closed until it completes.
+ */
+bool
+tapdisk_xenblkif_barrier_flush_pending(struct td_xenblkif * const blkif);
+
 #endif /* __TD_BLKIF_H__ */

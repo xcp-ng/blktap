@@ -809,6 +809,22 @@ tapdisk_xenblkif_resume(struct td_xenblkif * const blkif)
 
 
 bool
+tapdisk_xenblkif_barrier_flush_pending(struct td_xenblkif * const blkif)
+{
+	bool pending;
+
+	ASSERT(blkif);
+
+	pthread_mutex_lock(&blkif->mutex);
+	pending = blkif->barrier.msg && blkif->barrier.flush_issued &&
+		!blkif->barrier.flush_done;
+	pthread_mutex_unlock(&blkif->mutex);
+
+	return pending;
+}
+
+
+bool
 tapdisk_xenblkif_barrier_should_complete(
 		const struct td_xenblkif * const blkif)
 {

@@ -865,6 +865,38 @@ tapdisk_vbd_free(td_vbd_t *vbd)
 	free(vbd);
 }
 
+/*
+ * A barrier flush (see tapdisk_xenblkif_barrier_flush()) carries no vreq,
+ * so it is invisible to the pending_requests check: the image could be
+ * closed underneath it, and a flush dropped by the driver would leave the
+ * barrier, and hence the ring, stuck forever.
+ *
+ * Must be called once pending_requests is empty. A request moved to
+ * completed_requests may still issue the flush from its callback, which
+ * tapdisk_vbd_kick() runs with vbd->mutex held, so with @drain set also
+ * wait for that list to drain before looking at the rings.
+ */
+static bool
+tapdisk_vbd_barrier_flush_pending(td_vbd_t *vbd, bool drain)
+{
+	struct td_xenblkif *blkif;
+	bool busy;
+
+	if (drain) {
+		pthread_mutex_lock(&vbd->mutex);
+		busy = !list_empty(&vbd->completed_requests);
+		pthread_mutex_unlock(&vbd->mutex);
+		if (busy)
+			return true;
+	}
+
+	list_for_each_entry(blkif, &vbd->rings, entry)
+		if (tapdisk_xenblkif_barrier_flush_pending(blkif))
+			return true;
+
+	return false;
+}
+
 int
 tapdisk_vbd_close(td_vbd_t *vbd)
 {
@@ -886,6 +918,16 @@ tapdisk_vbd_close(td_vbd_t *vbd)
 		goto fail;
 
 	pthread_mutex_unlock(&vbd->mutex);
+
+	/*
+	 * Don't wait for completed_requests here: the check above deliberately
+	 * lets a dead or quiesced VBD close with completions left undelivered.
+	 */
+	if (tapdisk_vbd_barrier_flush_pending(vbd, false)) {
+		pthread_mutex_lock(&vbd->mutex);
+		goto fail;
+	}
+
 	return tapdisk_vbd_shutdown(vbd);
 
 fail:
@@ -1064,6 +1106,17 @@ tapdisk_vbd_pause(td_vbd_t *vbd)
 	if (err)
 		return err;
 
+	if (tapdisk_vbd_barrier_flush_pending(vbd, true)) {
+		/*
+		 * Not quiesced yet: tapdisk_vbd_check_state() skips quiesced VBDs,
+		 * and it is what delivers the remaining completions.
+		 */
+		pthread_mutex_lock(&vbd->mutex);
+		td_flag_clear(vbd->state, TD_VBD_QUIESCED);
+		td_flag_set(vbd->state, TD_VBD_QUIESCE_REQUESTED);
+		pthread_mutex_unlock(&vbd->mutex);
+		return -EAGAIN;
+	}
 
 	tapdisk_vbd_close_vdi(vbd);
 
