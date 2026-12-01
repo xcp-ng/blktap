@@ -646,7 +646,7 @@ fail:
 }
 
 
-int
+static int
 receive_info(int fd, char* buf, int size)
 {
 	return recv_fully_or_fail(fd, buf, size);
