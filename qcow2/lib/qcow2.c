@@ -6061,6 +6061,13 @@ void qcow2_signal_corruption(BlockDriverState *bs, bool fatal, int64_t offset,
 
     if (fatal) {
         qcow2_mark_corrupt(bs);
+        /*
+         * With bs->drv cleared, bdrv_close() no longer calls qcow2_close(),
+         * so the cache clean timer would never be deleted: it would outlive
+         * the BDS and trip the timerlist_has_timers() assertion when the
+         * AioContext is finalized. Delete it now.
+         */
+        cache_clean_timer_del(bs);
         bs->drv = NULL; /* make BDS unusable */
     }
 
