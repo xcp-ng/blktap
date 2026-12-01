@@ -201,6 +201,8 @@ struct qcow2_state {
 #define clear_qcow2_flag(word, flag) ((word) &= ~(flag))
 
 static void qcow2_complete(void *, int);
+static inline void signal_completion(struct qcow2_request *r);
+static inline void free_qcow2_request(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_aio_read(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_aio_write(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_commit(struct qcow2_state *s, struct qcow2_request *req);
@@ -289,6 +291,53 @@ static void block_bh(void *opaque)
 	struct qcow2_state *s = opaque;
 
 	qcow2_handle_requests(s);
+}
+
+/*
+ * Called by the I/O thread once it stopped serving requests, after the last
+ * drain. Anything still queued was never started, and dropping it would
+ * leave its owner waiting forever: a VBD request never completes, a commit
+ * caller sleeps on commit_cond. Complete them all instead.
+ */
+static void
+qcow2_fail_queued_requests(struct qcow2_state *s)
+{
+	struct qcow2_request *req;
+	unsigned int n = 0;
+
+	pthread_mutex_lock(&s->lock);
+	while ((req = QSIMPLEQ_FIRST(&s->inflight))) {
+		QSIMPLEQ_REMOVE_HEAD(&s->inflight, list);
+		pthread_mutex_unlock(&s->lock);
+		n++;
+
+		switch (req->op) {
+		case QCOW2_OP_READ:
+		case QCOW2_OP_WRITE:
+			/* Retried by the VBD once the image is reopened. */
+			req->error = -EBUSY;
+			signal_completion(req);
+			break;
+
+		case QCOW2_OP_COMMIT:
+		case QCOW2_OP_QUERY:
+		case QCOW2_OP_CANCEL_COMMIT:
+			/* The caller frees the request once woken up. */
+			pthread_mutex_lock(&s->commit_lock);
+			req->error = -ENODEV;
+			req->done  = true;
+			pthread_cond_signal(&s->commit_cond);
+			pthread_mutex_unlock(&s->commit_lock);
+			break;
+		}
+
+		pthread_mutex_lock(&s->lock);
+	}
+	pthread_mutex_unlock(&s->lock);
+
+	if (n)
+		DPRINTF("Qcow2: %s: failed %u request(s) queued at close\n",
+			s->name, n);
 }
 
 static void *
@@ -507,6 +556,9 @@ qcow2_open(void *opaque)
 	blk_set_aio_context(conf->blk, qemu_get_aio_context(), &error_abort);
 
 	blk_drain_all();
+
+	/* Must run before the bh is deleted: queueing a request schedules it. */
+	qcow2_fail_queued_requests(s);
 
 	qemu_bh_delete(s->bh);
 
