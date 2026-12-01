@@ -97,7 +97,9 @@ void
 tapdisk_xenio_ctx_put(struct td_xenio_ctx * ctx);
 
 /**
- * Process requests on the ring, if any. Returns the number of requests found.
+ * Process requests on the ring, if any. Returns the number of requests found,
+ * or -ENODEV if completing a pending barrier destroyed the (dead) blkif, in
+ * which case the caller must not touch it any more.
  */
 int
 tapdisk_xenio_ctx_process_ring(struct td_xenblkif *blkif,

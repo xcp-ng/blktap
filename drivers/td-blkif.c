@@ -435,7 +435,8 @@ tapdisk_xenblkif_cb_stoppolling(event_id_t id __attribute__((unused)),
 }
 
 void
-tapdisk_xenblkif_sched_chkrng(struct td_xenblkif *blkif)
+tapdisk_xenblkif_sched_chkrng_after(struct td_xenblkif *blkif,
+		struct timeval delay)
 {
 	int err;
 
@@ -447,8 +448,14 @@ tapdisk_xenblkif_sched_chkrng(struct td_xenblkif *blkif)
 	pthread_mutex_unlock(&blkif->mutex_chkrng);
 
 	err = tapdisk_server_event_set_timeout(
-			tapdisk_xenblkif_chkrng_event_id(blkif), TV_ZERO);
+			tapdisk_xenblkif_chkrng_event_id(blkif), delay);
 	ASSERT(!err);
+}
+
+void
+tapdisk_xenblkif_sched_chkrng(struct td_xenblkif *blkif)
+{
+	tapdisk_xenblkif_sched_chkrng_after(blkif, TV_ZERO);
 }
 
 void
@@ -566,6 +573,8 @@ tapdisk_xenblkif_connect(domid_t domid, int devid, const grant_ref_t * grefs,
 	td_blkif->barrier.flush_done = false;
 	td_blkif->barrier.flush_err = 0;
 	td_blkif->barrier.flush_inline = false;
+	td_blkif->barrier.flush_retry = false;
+	td_blkif->barrier.flush_retries = 0;
     td_blkif->chkrng_pending = false;
     pthread_mutex_init(&td_blkif->mutex_chkrng, NULL);
 

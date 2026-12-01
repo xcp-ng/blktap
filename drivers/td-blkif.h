@@ -212,6 +212,17 @@ struct td_xenblkif {
 		 */
 		bool flush_inline;
 		pthread_t flush_issuer;
+
+		/**
+		 * A failed flush is retried rather than reported: an error on an
+		 * empty barrier makes xen-blkfront turn flushes off for good, and
+		 * report the barrier as successful. flush_retry is set while a
+		 * retry is waiting for the next ring check; flush_retries and
+		 * flush_first_err bound the retries to TD_VBD_REQUEST_TIMEOUT.
+		 */
+		bool flush_retry;
+		unsigned int flush_retries;
+		struct timeval flush_first_err;
 	} barrier;
 
 	event_id_t chkrng_event;
@@ -384,6 +395,14 @@ tapdisk_start_polling(struct td_xenblkif *blkif);
  */
 void
 tapdisk_xenblkif_sched_chkrng(struct td_xenblkif *blkif);
+
+/**
+ * Like tapdisk_xenblkif_sched_chkrng(), but the ring check happens after
+ * @delay instead of on the next scheduler iteration.
+ */
+void
+tapdisk_xenblkif_sched_chkrng_after(struct td_xenblkif *blkif,
+		struct timeval delay);
 
 /**
  * Unschedules the ring check, unless a ring check has been requested and not

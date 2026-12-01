@@ -450,6 +450,52 @@ tapdisk_xenblkif_complete_request(struct td_xenblkif * const blkif,
 		bool lock);
 
 /**
+ * Decides whether a failed barrier flush is retried, and if so schedules the
+ * retry. Called with blkif->mutex held.
+ *
+ * Reporting the error is the worst outcome for the guest: xen-blkfront
+ * treats a failed empty barrier as "flush not supported", disables flushes
+ * until the next reconnect and completes the guest's flush successfully.
+ * So keep the barrier pending and retry, as the VBD does for its own
+ * requests, for up to TD_VBD_REQUEST_TIMEOUT. A dead ring is not retried:
+ * there is no guest left to protect, and the barrier must complete for the
+ * ring to be destroyed.
+ *
+ * The retry is driven by the ring check (see tapdisk_xenio_ctx_process_ring()),
+ * which runs on the main thread and is masked while the VBD is paused. Since
+ * no flush is in flight meanwhile, a pause can proceed, and the retry goes to
+ * whatever the leaf image is once the VBD is resumed.
+ */
+static bool
+tapdisk_xenblkif_barrier_flush_sched_retry(struct td_xenblkif * const blkif,
+		int err)
+{
+	struct timeval now;
+
+	if (blkif->dead)
+		return false;
+
+	gettimeofday(&now, NULL);
+	if (!blkif->barrier.flush_retries)
+		blkif->barrier.flush_first_err = now;
+	else if (now.tv_sec - blkif->barrier.flush_first_err.tv_sec >=
+			TD_VBD_REQUEST_TIMEOUT)
+		return false;
+
+	blkif->barrier.flush_retries++;
+	blkif->barrier.flush_issued = false;
+	blkif->barrier.flush_retry = true;
+
+	RING_ERR(blkif, "barrier flush failed: %s, retry %u in %ds\n",
+			strerror(err), blkif->barrier.flush_retries,
+			TD_VBD_RETRY_INTERVAL);
+
+	tapdisk_xenblkif_sched_chkrng_after(blkif,
+			TV_SECS(TD_VBD_RETRY_INTERVAL));
+	return true;
+}
+
+/**
  * Completion of the flush issued for a barrier request. Records the result
  * and re-enters tapdisk_xenblkif_complete_request() for the barrier, which
  * now acknowledges it to the front-end.
@@ -477,16 +523,29 @@ tapdisk_xenblkif_barrier_flush_cb(td_request_t treq, int err)
 	ASSERT(blkif->barrier.msg);
 	ASSERT(blkif->barrier.flush_issued && !blkif->barrier.flush_done);
 
+	err = err < 0 ? -err : err;
+	if (unlikely(err) && tapdisk_xenblkif_barrier_flush_sched_retry(blkif, err)) {
+		/*
+		 * The barrier stays pending. If the flush failed inline, the
+		 * issuer sees flush_done still false and leaves it at that.
+		 */
+		if (lock)
+			pthread_mutex_unlock(&blkif->mutex);
+		return;
+	}
+
 	blkif->barrier.flush_done = true;
-	blkif->barrier.flush_err = err < 0 ? -err : err;
-	if (unlikely(blkif->barrier.flush_err)) {
-		RING_ERR(blkif, "barrier flush failed: %s\n",
-				strerror(blkif->barrier.flush_err));
+	blkif->barrier.flush_err = err;
+	if (unlikely(err)) {
+		RING_ERR(blkif, "barrier flush failed: %s, giving up after %u "
+				"retries\n", strerror(err), blkif->barrier.flush_retries);
 		if (likely(!blkif->dead)) {
 			blkif->stats.errors.img++;
 			blkif->vbd_stats.stats->io_errors++;
 		}
-	}
+	} else if (unlikely(blkif->barrier.flush_retries))
+		RING_ERR(blkif, "barrier flush succeeded after %u retries\n",
+				blkif->barrier.flush_retries);
 
 	if (!lock)
 		return; /* the issuer completes the barrier on return */
@@ -502,6 +561,34 @@ tapdisk_xenblkif_barrier_flush_cb(td_request_t treq, int err)
 	 */
 	if (!tapdisk_xenblkif_complete_request(blkif, req, 0, 1, true))
 		tapdisk_vbd_kick(vbd, true);
+}
+
+bool
+tapdisk_xenblkif_barrier_retry_flush(struct td_xenblkif * const blkif)
+{
+	ASSERT(blkif);
+	ASSERT(blkif->barrier.msg);
+	ASSERT(blkif->barrier.flush_retry);
+	ASSERT(!blkif->barrier.flush_issued && !blkif->barrier.flush_done);
+
+	blkif->barrier.flush_retry = false;
+
+	if (unlikely(blkif->dead)) {
+		/*
+		 * The ring died while the retry was pending: nobody is waiting
+		 * for the barrier any more, complete it without flushing.
+		 */
+		blkif->barrier.flush_issued = true;
+		blkif->barrier.flush_done = true;
+		blkif->barrier.flush_err = EIO;
+	}
+
+	if (!tapdisk_xenblkif_barrier_should_complete(blkif))
+		return false;
+
+	/* Issues the flush again, or completes the barrier if it can. */
+	return tapdisk_xenblkif_complete_request(blkif,
+			msg_to_tapreq(blkif->barrier.msg), 0, 1, false);
 }
 
 /**
