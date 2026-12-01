@@ -328,7 +328,7 @@ qcow2_fail_queued_requests(struct qcow2_state *s)
 		case QCOW2_OP_FLUSH:
 			/* Same as qcow2_complete(): no vreq to kick. */
 			td_complete_request(req->treq, -EIO);
-			free_qcow2_request(s, req);
+			free(req); /* not from the pool, see qcow2_queue_flush() */
 			s->returned++;
 			break;
 
@@ -941,7 +941,7 @@ static void qcow2_complete(void *opaque, int ret)
 			DBG(TLOG_DBG, "%s: flush complete, err: %d\n",
 				req->treq.image->name, req->error);
 			td_complete_request(req->treq, req->error);
-			free_qcow2_request(s, req);
+			free(req); /* not from the pool, see qcow2_queue_flush() */
 			s->returned++;
 			break;
 
@@ -1069,17 +1069,40 @@ qcow2_queue_write(td_driver_t *driver, td_request_t treq)
 	qcow2_queue(driver, &treq, QCOW2_OP_WRITE);
 }
 
+/*
+ * Flushes don't come from the request pool: unlike reads and writes, which
+ * the VBD retries on -EBUSY, a failed flush fails the guest's barrier, and
+ * the pool is shared with every other user of the image (other rings, the
+ * NBD server). A flush needs no iovec, so allocate it on its own.
+ */
 static void
 qcow2_queue_flush(td_driver_t *driver, td_request_t treq)
 {
 	struct qcow2_state *s = (struct qcow2_state *)driver->data;
-	int err;
+	struct qcow2_request *req;
 
 	DBG(TLOG_DBG, "%s: flush\n", treq.image->name);
 
-	err = schedule_request(s, &treq, QCOW2_OP_FLUSH);
-	if (err)
-		td_complete_request(treq, err);
+	req = calloc(1, sizeof(*req));
+	if (!req) {
+		td_complete_request(treq, -ENOMEM);
+		return;
+	}
+
+	req->state = s;
+	req->treq  = treq;
+	req->op    = QCOW2_OP_FLUSH;
+#if DEBUGGING != 0
+	req->id = -1;
+	gettimeofday(&req->allocate_tv, NULL);
+#endif
+
+	pthread_mutex_lock(&s->lock);
+	QSIMPLEQ_INSERT_TAIL(&s->inflight, req, list);
+	pthread_mutex_unlock(&s->lock);
+
+	qemu_bh_schedule(s->bh);
+	s->schedule++;
 }
 
 int
