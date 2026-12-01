@@ -267,6 +267,23 @@ out:
     return -err;
 }
 
+/*
+ * Must be called after the image chain has been closed: in mirror mode the
+ * secondary is part of the chain and has already been freed with it, so
+ * only the reference must go. tapdisk_vbd_add_secondary() sets it again
+ * when the VDI is reopened.
+ */
+static void
+tapdisk_vbd_drop_secondary(td_vbd_t *vbd)
+{
+	if (vbd->secondary &&
+	    vbd->secondary_mode != TD_VBD_SECONDARY_MIRROR)
+		tapdisk_image_close(vbd->secondary);
+
+	vbd->secondary = NULL;
+	vbd->secondary_mode = TD_VBD_SECONDARY_DISABLED;
+}
+
 void
 tapdisk_vbd_close_vdi(td_vbd_t *vbd)
 {
@@ -284,12 +301,7 @@ tapdisk_vbd_close_vdi(td_vbd_t *vbd)
     }
 
 	tapdisk_image_close_chain(&vbd->images);
-
-	if (vbd->secondary &&
-	    vbd->secondary_mode != TD_VBD_SECONDARY_MIRROR) {
-		tapdisk_image_close(vbd->secondary);
-		vbd->secondary = NULL;
-	}
+	tapdisk_vbd_drop_secondary(vbd);
 
 	if (vbd->retired) {
 		tapdisk_image_close(vbd->retired);
@@ -620,6 +632,7 @@ int
 tapdisk_vbd_open_vdi(td_vbd_t *vbd, const char *name, td_flag_t flags, int prt_devnum, td_err *error)
 {
 	char *tmp = vbd->name;
+	td_flag_t old_flags = vbd->flags;
 	int err;
 
 	td_err_init_errno(error);
@@ -733,8 +746,13 @@ fail:
 
 	if (!list_empty(&vbd->images))
 		tapdisk_image_close_chain(&vbd->images);
+	tapdisk_vbd_drop_secondary(vbd);
 
-	vbd->flags = 0;
+	/*
+	 * Keep the flags of the previous open: a resume retries the open with
+	 * vbd->flags, which must still request the secondary, the log, etc.
+	 */
+	vbd->flags = old_flags;
 
 	return td_err_set_errno(error, err);
 }
