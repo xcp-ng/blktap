@@ -101,6 +101,7 @@ enum qcow2_ops {
 	QCOW2_OP_COMMIT,
 	QCOW2_OP_QUERY,
 	QCOW2_OP_CANCEL_COMMIT,
+	QCOW2_OP_BLOCK_STATUS,
 };
 
 struct qcow2_state;
@@ -113,7 +114,7 @@ struct qcow2_request {
 	bool                    done;
 	enum qcow2_ops          op;
 	union {
-		/* OP_READ, OP_WRITE */
+		/* OP_READ, OP_WRITE, OP_BLOCK_STATUS */
 		td_request_t        treq;
 		/* OP_COMMIT */
 		char *              top;
@@ -206,6 +207,7 @@ static inline void do_aio_write(struct qcow2_state *s, struct qcow2_request *req
 static inline void do_commit(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_query_commit_job(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_cancel_commit_job(struct qcow2_state *s, struct qcow2_request *req);
+static inline void do_block_status(struct qcow2_state *s, struct qcow2_request *req);
 static int qcow2_cancel_commit_job(td_driver_t *driver, bool wait);
 
 static int
@@ -276,6 +278,9 @@ static void qcow2_handle_requests(struct qcow2_state *s)
 				break;
 			case QCOW2_OP_CANCEL_COMMIT:
 				do_cancel_commit_job(s, req);
+				break;
+			case QCOW2_OP_BLOCK_STATUS:
+				do_block_status(s, req);
 				break;
 		}
 		pthread_mutex_lock(&s->lock);
@@ -969,6 +974,114 @@ qcow2_queue_write(td_driver_t *driver, td_request_t treq)
 	qcow2_queue(driver, &treq, QCOW2_OP_WRITE);
 }
 
+static void
+qcow2_queue_block_status(td_driver_t *driver, td_request_t treq)
+{
+	qcow2_queue(driver, &treq, QCOW2_OP_BLOCK_STATUS);
+}
+
+/*
+ * Block status of a request, for NBD_CMD_BLOCK_STATUS (base:allocation).
+ *
+ * blk_co_block_status_above() with a NULL base answers for the whole chain.
+ *
+ * The request is split in one piece per range of identical status, each
+ * completed with its own status; the tapdisk VBD layer merges adjacent
+ * pieces with the same status into a single extent.
+ * The extent flags are mapped like qemu's own NBD server does:
+ * - 0 for data
+ * - HOLE when no layer has data,
+ * - ZERO when the range reads as zeros.
+ */
+static void coroutine_fn
+qcow2_block_status_co(void* opaque)
+{
+	int err = 0;
+	struct qcow2_request* req = opaque;
+	struct qcow2_state* s = req->state;
+	BlockBackend* blk = s->conf.blk;
+	td_request_t treq = req->treq;
+
+	while(treq.secs){
+		int ret;
+		uint64_t secs;
+		int64_t pnum = 0;
+		td_request_t clone = treq;
+
+		ret = blk_co_block_status_above(blk, NULL,
+						(int64_t)treq.sec << s->blk_shift,
+						(int64_t)treq.secs << s->blk_shift,
+						&pnum, NULL, NULL);
+		if(ret < 0){
+			err = ret;
+			break;
+		}
+
+		secs = pnum >> s->blk_shift;
+		if(secs == 0){
+			/*
+			 * Less than a sector of this status: report one sector
+			 * as data, which is always safe for the client.
+			 */
+			secs = 1;
+			ret = BDRV_BLOCK_DATA;
+		}
+
+		if(secs > treq.secs){
+			secs = treq.secs;
+		}
+
+		clone.status = ((ret & BDRV_BLOCK_DATA) ? 0 : TD_BLOCK_STATE_HOLE) |
+			       ((ret & BDRV_BLOCK_ZERO) ? TD_BLOCK_STATE_ZERO : 0);
+
+		treq.sec  += secs;
+		treq.secs -= secs;
+
+		if(!treq.secs){
+			/* Last piece: completed through signal_completion() */
+			clone.secs = secs;
+			req->treq = clone;
+			break;
+		}
+
+		clone.secs = secs;
+		td_complete_request(clone, 0);
+	}
+
+	if(err){
+		ERR(s, err, "%s: block status, lsec: 0x%08"PRIx64", secs: 0x%04x",
+		    treq.image->name, treq.sec, treq.secs);
+		/* What is left of the request fails */
+		req->treq = treq;
+	}
+	req->error = err;
+
+	s->completed++;
+	signal_completion(req);
+
+	/* After the completion: _qcow2_close() drains on this counter */
+	blk_dec_in_flight(blk);
+}
+
+/*
+ * The existing code from Qemu to list block status is supposed to be run
+ * in a coroutine since it's supposed to be interruptible.
+ */
+static inline void
+do_block_status(struct qcow2_state *s, struct qcow2_request *req)
+{
+	Coroutine* co;
+	BlockBackend* blk = s->conf.blk;
+
+	DBG(TLOG_DBG, "%s: block status, lsec: 0x%08"PRIx64", secs: 0x%04x\n",
+	    req->treq.image->name, req->treq.sec, req->treq.secs);
+
+	s->queued++;
+	blk_inc_in_flight(blk);
+	co = qemu_coroutine_create(qcow2_block_status_co, req);
+	aio_co_enter(qemu_get_current_aio_context(), co);
+}
+
 int
 qcow2_commit(td_driver_t *driver, const char *name)
 {
@@ -1293,7 +1406,7 @@ struct tap_disk tapdisk_qcow = {
 	.td_open            = _qcow2_open,
 	.td_close           = _qcow2_close,
 	.td_queue_read      = qcow2_queue_read,
-	.td_queue_block_status = NULL,
+	.td_queue_block_status = qcow2_queue_block_status,
 	.td_queue_write     = qcow2_queue_write,
 	.td_get_parent_id   = qcow2_get_parent_id,
 	.td_validate_parent = qcow2_validate_parent,
