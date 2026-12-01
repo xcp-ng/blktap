@@ -167,12 +167,6 @@ tapdisk_vbd_first_image(td_vbd_t *vbd)
 	return image;
 }
 
-td_image_t *
-tapdisk_vbd_leaf_image(td_vbd_t *vbd)
-{
-	return tapdisk_vbd_first_image(vbd);
-}
-
 static inline td_image_t *
 tapdisk_vbd_first_non_log_image(td_vbd_t *vbd)
 {
@@ -183,6 +177,17 @@ tapdisk_vbd_first_non_log_image(td_vbd_t *vbd)
 			return image;
 
 	return NULL;
+}
+
+/*
+ * The CBT log image sitting on top of the chain (DISK_TYPE_LOG) holds no
+ * guest data: it marks writes in its bitmap and forwards everything to the
+ * image below. That image is the one whose data must be made durable.
+ */
+td_image_t *
+tapdisk_vbd_leaf_image(td_vbd_t *vbd)
+{
+	return tapdisk_vbd_first_non_log_image(vbd);
 }
 
 static inline td_image_t *
