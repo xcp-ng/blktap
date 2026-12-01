@@ -5,14 +5,14 @@
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are met:
- * 
+ *
  *  1. Redistributions of source code must retain the above copyright
  *     notice, this list of conditions and the following disclaimer.
  *  2. Redistributions in binary form must reproduce the above copyright
  *     notice, this list of conditions and the following disclaimer in the
  *     documentation and/or other materials provided with the distribution.
- *  3. Neither the name of the copyright holder nor the names of its 
- *     contributors may be used to endorse or promote products derived from 
+ *  3. Neither the name of the copyright holder nor the names of its
+ *     contributors may be used to endorse or promote products derived from
  *     this software without specific prior written permission.
  *
  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
@@ -173,6 +173,7 @@ int recv_fully_or_fail(int f, void *buf, size_t len) {
 int send_fully_or_fail(int f, const void *buf, size_t len) {
 	ssize_t res;
 	int err = 0;
+
 	while (len > 0) {
 		res = send(f, buf, len, 0);
 		if (res > 0) {
@@ -214,7 +215,7 @@ convert_extents_to_block_descriptors (struct tapdisk_extents *extents)
     size_t i, nr_extents = extents->count;
     struct nbd_block_descriptor *blocks;
     tapdisk_extent_t *curr_extent = extents->head;
-    
+
     blocks = calloc (nr_extents, sizeof (struct nbd_block_descriptor));
     if(blocks == NULL) {
 	    return NULL;
@@ -273,7 +274,7 @@ send_structured_reply_error(int fd, char *id, int error)
 }
 
 static int
-send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *extents)
+send_structured_reply_block_status (int fd, char *id, struct tapdisk_extents *extents)
 {
 	struct nbd_structured_reply reply;
 	struct nbd_block_descriptor *blocks;
@@ -286,7 +287,7 @@ send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *ex
 		ERR("Could not allocate blocks for extents");
 		ret = -1;
 		goto done;
-	}	
+	}
 
 	reply.magic = htobe32 (NBD_STRUCTURED_REPLY_MAGIC);
 	memcpy(&reply.handle, id, sizeof(reply.handle));
@@ -300,15 +301,16 @@ send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *ex
 		ERR("Could  not send stuctured reply struct");
 		ret = -errno;
 		goto done;
-	}	
+	}
 
 	context_id = htobe32 (base_allocation_id);
+
 	rc = send (fd, &context_id, sizeof(context_id), 0);
 	if(rc != sizeof(context_id)) {
 		ERR("Could  not send contect_id");
 		ret = -errno;
 		goto done;
-	}	
+	}
 
 	for (i = 0; i < nr_blocks; ++i) {
 		rc = send (fd, &blocks[i], sizeof blocks[i], 0);
@@ -316,11 +318,11 @@ send_structured_reply_block_status (int fd, char* id, struct tapdisk_extents *ex
 			ERR("Could not send extent block");
 			ret = -errno;
 			goto done;
-		}	
+		}
 	}
 done:
 	free(blocks);
-	return ret;   
+	return ret;
 }
 
 td_nbdserver_req_t *
@@ -373,8 +375,11 @@ send_nbd_rep_server(int fd, const char *name, int namelen)
 {
 	struct nbd_fixed_new_option_reply *reply;
 	struct nbd_fixed_new_option_rep_server *rep;
-	size_t 	size = sizeof(struct nbd_fixed_new_option_reply) + sizeof(struct nbd_fixed_new_option_rep_server) + namelen;
 	int 	rc;
+	size_t 	size =
+		sizeof(struct nbd_fixed_new_option_reply) +
+		sizeof(struct nbd_fixed_new_option_rep_server) +
+		namelen;
 
 	reply = malloc(size);
 	if (!reply) {
@@ -459,7 +464,7 @@ tapdisk_nbdserver_reqs_free(td_nbdserver_client_t *client)
 	}
 }
 
-static int 
+static int
 send_info_export(int new_fd, uint32_t option, uint32_t reply, uint16_t info, uint64_t exportsize,
 		  uint16_t flags)
 {
@@ -498,15 +503,16 @@ send_info_block_size (int new_fd, uint32_t option, uint32_t reply, uint16_t info
 	struct nbd_fixed_new_option_reply fixed_new_option_reply;
 	struct nbd_fixed_new_option_reply_info_block_size block_info;
 
-	fixed_new_option_reply.magic = htobe64 (NBD_REP_MAGIC);
-	fixed_new_option_reply.option = htobe32 (option);
-	fixed_new_option_reply.reply = htobe32 (reply);
+	fixed_new_option_reply.magic    = htobe64 (NBD_REP_MAGIC);
+	fixed_new_option_reply.option   = htobe32 (option);
+	fixed_new_option_reply.reply    = htobe32 (reply);
 	fixed_new_option_reply.replylen = htobe32 (sizeof (block_info));
 
-	block_info.info = htobe16 (info);
-	block_info.min_block_size = htobe32(min_block_size);
+	block_info.info                 = htobe16 (info);
+	block_info.min_block_size       = htobe32(min_block_size);
 	block_info.preferred_block_size = htobe32(preferred_block_size);
-	block_info.max_block_size = htobe32(max_block_size);
+	block_info.max_block_size       = htobe32(max_block_size);
+
 	int rc = send_fully_or_fail(new_fd, &fixed_new_option_reply, sizeof(fixed_new_option_reply));
 	if (rc < 0) {
 		ERR("Failed to send new_option_reply");
@@ -529,10 +535,11 @@ send_meta_context (int new_fd, uint32_t reply, uint32_t context_id, const char *
 	struct nbd_fixed_new_option_reply_meta_context context;
 	const size_t namelen = strlen (name);
 
-	fixed_new_option_reply.magic = htobe64 (NBD_REP_MAGIC);
-	fixed_new_option_reply.option = htobe32 (NBD_OPT_SET_META_CONTEXT);
-	fixed_new_option_reply.reply = htobe32 (reply);
+	fixed_new_option_reply.magic    = htobe64 (NBD_REP_MAGIC);
+	fixed_new_option_reply.option   = htobe32 (NBD_OPT_SET_META_CONTEXT);
+	fixed_new_option_reply.reply    = htobe32 (reply);
 	fixed_new_option_reply.replylen = htobe32 (sizeof context + namelen);
+
 	context.context_id = htobe32 (context_id);
 
 	if (send_fully_or_fail(new_fd, &fixed_new_option_reply, sizeof(fixed_new_option_reply)) < 0) {
@@ -705,7 +712,7 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 				be64toh(n_option.version), NBD_OPT_MAGIC);
 			goto fail;
 		}
-		opt_len = be32toh (n_option.optlen);
+		opt_len = be32toh(n_option.optlen);
 		if (opt_len > MAX_REQUEST_SIZE) {
 			ERR ("NBD optlen to big (%" PRIu32 ")", opt_len);
 			goto fail;
@@ -718,7 +725,10 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 				char *buf = NULL;
 
 				INFO("Processing NBD_OPT_EXPORT_NAME");
-				if (!(buf=malloc(opt_len + 1))) { ERR("malloc fail"); goto fail; }
+				if (!(buf = malloc(opt_len + 1))) {
+					ERR("malloc fail");
+					goto fail;
+				}
 				if(receive_info(new_fd, (char *)buf, opt_len) < 0) {
 					ERR ("Failed to received data for NBD_OPT_EXPORT_NAME");
 					free(buf);
@@ -730,6 +740,7 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 				bzero(&handshake_finish, sizeof handshake_finish);
 				handshake_finish.exportsize = htobe64(NBD_EXPORTSIZE(server));
 				handshake_finish.eflags = htobe16(NBD_FLAGS);
+
 				size_t len = no_zeroes ? 10 : sizeof(handshake_finish);
 				if (send_fully_or_fail(new_fd, &handshake_finish, len) < 0) {
 					ERR ("Failed to send handshake finish");
@@ -767,7 +778,8 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 				break;
 			case NBD_OPT_GO:
 				INFO("Processing NBD_OPT_GO");
-				if (send_nbd_opt_infogo(new_fd, server, NBD_OPT_GO)) goto fail;
+				if (send_nbd_opt_infogo(new_fd, server, NBD_OPT_GO))
+					goto fail;
 				/* Immediately enter data transfer */
 				goto done;
 				break;
@@ -825,7 +837,7 @@ receive_newstyle_options(td_nbdserver_client_t *client, int new_fd, bool no_zero
 			default:
 				goto fail;
 		}
-	} 
+	}
 
 	if (n_options >= MAX_OPTIONS) {
 		ERR("Max number of nbd options exceeded (%d)", MAX_OPTIONS);
@@ -1239,8 +1251,8 @@ tapdisk_nbdserver_new_protocol_handshake(td_nbdserver_client_t *client, int new_
 		return -1;
 	}
 	/* We may need to wait upto 40 seconds for a reply especially during
-	 * SXM contexts, so setup an event and return so that tapdisk is 
-	 * reponsive during the interim*/
+	 * SXM contexts, so setup an event and return so that tapdisk is
+	 * reponsive during the interim */
 
 	tapdisk_server_register_event( SCHEDULER_POLL_READ_FD,
 				       new_fd, TV_ZERO,
@@ -1412,9 +1424,9 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		goto fail;
 	}
 
-	request.from = ntohll(request.from);
+	request.from  = ntohll(request.from);
 	request.flags = ntohs(request.flags);
-	request.type = ntohs(request.type);
+	request.type  = ntohs(request.type);
 	len = ntohl(request.len);
 	if (((len & 0x1ff) != 0) || ((request.from & 0x1ff) != 0)) {
 		ERR("Non sector-aligned request (%"PRIu64", %d)",
@@ -1583,6 +1595,7 @@ tapdisk_nbdserver_alloc(td_vbd_t *vbd, td_disk_info_t info, nbd_protocol_style_t
 {
 	td_nbdserver_t *server;
 	char fdreceiver_path[TAPDISK_NBDSERVER_MAX_PATH_LEN];
+	const char* path;
 
 	server = calloc(1, sizeof(*server));
 	if (!server) {
@@ -1618,25 +1631,28 @@ tapdisk_nbdserver_alloc(td_vbd_t *vbd, td_disk_info_t info, nbd_protocol_style_t
 			break;
 	}
 
+	path = (style == TAPDISK_NBD_PROTOCOL_OLD) ?
+		TAPDISK_NBDSERVER_OLD_LISTEN_SOCK_PATH : TAPDISK_NBDSERVER_NEW_LISTEN_SOCK_PATH;
 	if (snprintf(fdreceiver_path, TAPDISK_NBDSERVER_MAX_PATH_LEN,
 			"%s%d.%d",
-			(style == TAPDISK_NBD_PROTOCOL_OLD)?TAPDISK_NBDSERVER_OLD_LISTEN_SOCK_PATH:TAPDISK_NBDSERVER_NEW_LISTEN_SOCK_PATH,
+			path,
 			getpid(),
 			vbd->uuid) < 0) {
 		ERR("Failed to snprintf fdreceiver_path");
 		goto fail;
 	}
 
-	server->fdreceiver = td_fdreceiver_start(fdreceiver_path,
-			tapdisk_nbdserver_fdreceiver_cb, server);
+	server->fdreceiver = td_fdreceiver_start(fdreceiver_path, tapdisk_nbdserver_fdreceiver_cb, server);
 	if (!server->fdreceiver) {
 		ERR("Error setting up fd receiver");
 		goto fail;
 	}
 
+	path = (style == TAPDISK_NBD_PROTOCOL_OLD) ?
+		TAPDISK_NBDSERVER_OLD_SOCK_PATH : TAPDISK_NBDSERVER_NEW_SOCK_PATH;
 	if (snprintf(server->sockpath, TAPDISK_NBDSERVER_MAX_PATH_LEN,
 			"%s%d.%d",
-			(style == TAPDISK_NBD_PROTOCOL_OLD)?TAPDISK_NBDSERVER_OLD_SOCK_PATH:TAPDISK_NBDSERVER_NEW_SOCK_PATH,
+			path,
 			getpid(),
 			vbd->uuid) < 0) {
 		ERR("Failed to snprintf sockpath");
@@ -1840,7 +1856,7 @@ tapdisk_nbdserver_listen_unix(td_nbdserver_t *server)
 
 	server->local.sun_family = AF_UNIX;
 
-	if (unlikely(strlen(server->sockpath) > 
+	if (unlikely(strlen(server->sockpath) >
 		     (sizeof(server->local.sun_path) - 1))) {
 		err = -ENAMETOOLONG;
 		ERR("socket name too long: %s\n", server->sockpath);
