@@ -458,6 +458,8 @@ static void
 tapdisk_xenblkif_barrier_flush_cb(td_request_t treq, int err)
 {
 	struct td_xenblkif * const blkif = treq.cb_data;
+	struct td_xenblkif_req *req;
+	td_vbd_t *vbd;
 	bool lock;
 
 	ASSERT(blkif);
@@ -489,11 +491,17 @@ tapdisk_xenblkif_barrier_flush_cb(td_request_t treq, int err)
 	if (!lock)
 		return; /* the issuer completes the barrier on return */
 
+	req = msg_to_tapreq(blkif->barrier.msg);
+	vbd = blkif->vbd;
+
 	pthread_mutex_unlock(&blkif->mutex);
 
-	tapdisk_xenblkif_complete_request(blkif,
-			msg_to_tapreq(blkif->barrier.msg), 0, 1, true);
-	tapdisk_vbd_kick(blkif->vbd, true);
+	/*
+	 * On a dead ring the barrier can be the last pending request, in which
+	 * case completing it destroys the blkif: it must not be touched after.
+	 */
+	if (!tapdisk_xenblkif_complete_request(blkif, req, 0, 1, true))
+		tapdisk_vbd_kick(vbd, true);
 }
 
 /**
