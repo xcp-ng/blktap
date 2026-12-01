@@ -66,13 +66,19 @@
 
 #define MEGABYTES 1024 * 1024
 
+#define MAX_LISTEN_BACKLOG 10
+
 #define NBD_SERVER_NUM_REQS 8
 #define MAX_REQUEST_SIZE (64 * MEGABYTES)
+
+#define NBD_INFO_BLOCK_SIZE_MIN   1
+#define NBD_INFO_BLOCK_SIZE_PREF  4096
+#define NBD_INFO_BLOCK_SIZE_MAX   (2 * MEGABYTES)
 
 /* buffers up to this size are kept: NBD_SERVER_NUM_REQS (8) per client => 32 MiB at most */
 #define NBD_SERVER_KEPT_BUFFER_MAX (4 * MEGABYTES)
 
-uint16_t gflags = (NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES);
+static const uint16_t default_nbd_flags = (NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES);
 
 /*
  * Server
@@ -618,7 +624,10 @@ send_nbd_opt_infogo(int fd, td_nbdserver_t *server, int option)
 		goto fail1;
 	}
 
-	if (send_info_block_size(fd, option, NBD_REP_INFO, NBD_INFO_BLOCK_SIZE, 1, 4096, 2 * MEGABYTES)) {
+	if (send_info_block_size(fd, option, NBD_REP_INFO, NBD_INFO_BLOCK_SIZE,
+				 NBD_INFO_BLOCK_SIZE_MIN,
+				 NBD_INFO_BLOCK_SIZE_PREF,
+				 NBD_INFO_BLOCK_SIZE_MAX)) {
 		ERR("Could not send reply info block size");
 		goto fail1;
 	}
@@ -1239,11 +1248,11 @@ fail:
 int
 tapdisk_nbdserver_new_protocol_handshake(td_nbdserver_client_t *client, int new_fd)
 {
-	struct nbd_new_handshake handshake;
-
-	handshake.nbdmagic = htobe64 (NBD_MAGIC);
-	handshake.version = htobe64 (NBD_OPT_MAGIC);
-	handshake.gflags = htobe16 (gflags);
+	struct nbd_new_handshake handshake = {
+		.nbdmagic = htobe64(NBD_MAGIC),
+		.version = htobe64(NBD_OPT_MAGIC),
+		.gflags = htobe16(default_nbd_flags)
+	};
 
 	int rc = send_fully_or_fail(new_fd, &handshake, sizeof(handshake));
 	if (rc < 0) {
@@ -1814,7 +1823,7 @@ tapdisk_nbdserver_listen_inet(td_nbdserver_t *server, const int port)
 		goto out;
 	}
 
-	err = listen(server->fdrecv_listening_fd, 10);
+	err = listen(server->fdrecv_listening_fd, MAX_LISTEN_BACKLOG);
 	if (err) {
 		err = -errno;
 		ERR("listen: %s", strerror(-err));
