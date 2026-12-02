@@ -193,6 +193,36 @@ struct td_xenblkif {
 		 * I/O error code for the write I/O part of a barrier request (if any).
 		 */
 		int io_err;
+
+		/**
+		 * A barrier must not be acknowledged until every preceding write,
+		 * and the barrier's own write (if any), is on stable storage. Once
+		 * all of them have completed we issue one flush to the leaf image
+		 * and only acknowledge the barrier when that flush completes.
+		 */
+		bool flush_issued;
+		bool flush_done;
+		int flush_err;
+
+		/**
+		 * The flush is issued with the blkif mutex held. If the driver
+		 * completes it synchronously (e.g. it cannot allocate a request),
+		 * the completion callback runs on this same thread, under the
+		 * same lock, and must not try to take it again.
+		 */
+		bool flush_inline;
+		pthread_t flush_issuer;
+
+		/**
+		 * A failed flush is retried rather than reported: an error on an
+		 * empty barrier makes xen-blkfront turn flushes off for good, and
+		 * report the barrier as successful. flush_retry is set while a
+		 * retry is waiting for the next ring check; flush_retries and
+		 * flush_first_err bound the retries to TD_VBD_REQUEST_TIMEOUT.
+		 */
+		bool flush_retry;
+		unsigned int flush_retries;
+		struct timeval flush_first_err;
 	} barrier;
 
 	event_id_t chkrng_event;
@@ -367,6 +397,14 @@ void
 tapdisk_xenblkif_sched_chkrng(struct td_xenblkif *blkif);
 
 /**
+ * Like tapdisk_xenblkif_sched_chkrng(), but the ring check happens after
+ * @delay instead of on the next scheduler iteration.
+ */
+void
+tapdisk_xenblkif_sched_chkrng_after(struct td_xenblkif *blkif,
+		struct timeval delay);
+
+/**
  * Unschedules the ring check, unless a ring check has been requested and not
  * honoured yet, in which case the event is left armed.
  */
@@ -379,5 +417,12 @@ tapdisk_xenblkif_unsched_chkrng(struct td_xenblkif *blkif);
 bool
 tapdisk_xenblkif_barrier_should_complete(
 		const struct td_xenblkif * const blkif);
+
+/**
+ * Tells whether the flush issued to make a barrier durable is still in
+ * flight. The image must not be closed until it completes.
+ */
+bool
+tapdisk_xenblkif_barrier_flush_pending(struct td_xenblkif * const blkif);
 
 #endif /* __TD_BLKIF_H__ */

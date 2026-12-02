@@ -301,6 +301,19 @@ tapdisk_xenio_ctx_process_ring(struct td_xenblkif *blkif,
      * revoked or reissued.
      */
     pthread_mutex_lock(&blkif->mutex);
+
+    /*
+     * A barrier whose flush failed is waiting for this ring check to retry
+     * it. This must come before the dead-ring check: a ring that died in
+     * the meantime still has to complete the barrier to be destroyed.
+     */
+    if (unlikely(blkif->barrier.flush_retry)) {
+        if (tapdisk_xenblkif_barrier_retry_flush(blkif))
+            return -ENODEV; /* blkif destroyed, see td-ctx.h */
+        pthread_mutex_unlock(&blkif->mutex);
+        return 0;
+    }
+
     if (unlikely(blkif->dead)) {
         pthread_mutex_unlock(&blkif->mutex);
         return 0;
@@ -354,6 +367,11 @@ tapdisk_xenio_ctx_process_ring(struct td_xenblkif *blkif,
 			blkif->barrier.msg = reqs[(n_reqs - 1)];
 			blkif->barrier.io_done = false;
 			blkif->barrier.io_err = 0;
+			blkif->barrier.flush_issued = false;
+			blkif->barrier.flush_done = false;
+			blkif->barrier.flush_err = 0;
+			blkif->barrier.flush_retry = false;
+			blkif->barrier.flush_retries = 0;
 			break;
 		}
 

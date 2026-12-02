@@ -98,6 +98,7 @@
 enum qcow2_ops {
 	QCOW2_OP_READ,
 	QCOW2_OP_WRITE,
+	QCOW2_OP_FLUSH,
 	QCOW2_OP_COMMIT,
 	QCOW2_OP_QUERY,
 	QCOW2_OP_CANCEL_COMMIT,
@@ -201,8 +202,11 @@ struct qcow2_state {
 #define clear_qcow2_flag(word, flag) ((word) &= ~(flag))
 
 static void qcow2_complete(void *, int);
+static inline void signal_completion(struct qcow2_request *r);
+static inline void free_qcow2_request(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_aio_read(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_aio_write(struct qcow2_state *s, struct qcow2_request *req);
+static inline void do_aio_flush(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_commit(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_query_commit_job(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_cancel_commit_job(struct qcow2_state *s, struct qcow2_request *req);
@@ -268,6 +272,9 @@ static void qcow2_handle_requests(struct qcow2_state *s)
 			case QCOW2_OP_WRITE:
 				do_aio_write(s, req);
 				break;
+			case QCOW2_OP_FLUSH:
+				do_aio_flush(s, req);
+				break;
 			case QCOW2_OP_COMMIT:
 				do_commit(s, req);
 				break;
@@ -289,6 +296,61 @@ static void block_bh(void *opaque)
 	struct qcow2_state *s = opaque;
 
 	qcow2_handle_requests(s);
+}
+
+/*
+ * Called by the I/O thread once it stopped serving requests, after the last
+ * drain. Anything still queued was never started, and dropping it would
+ * leave its owner waiting forever: a barrier flush that never completes
+ * keeps the ring stuck, a commit caller sleeps on commit_cond. Complete
+ * them all instead, including those queued by the completions themselves.
+ */
+static void
+qcow2_fail_queued_requests(struct qcow2_state *s)
+{
+	struct qcow2_request *req;
+	unsigned int n = 0;
+
+	pthread_mutex_lock(&s->lock);
+	while ((req = QSIMPLEQ_FIRST(&s->inflight))) {
+		QSIMPLEQ_REMOVE_HEAD(&s->inflight, list);
+		pthread_mutex_unlock(&s->lock);
+		n++;
+
+		switch (req->op) {
+		case QCOW2_OP_READ:
+		case QCOW2_OP_WRITE:
+			/* Retried by the VBD once the image is reopened. */
+			req->error = -EBUSY;
+			signal_completion(req);
+			break;
+
+		case QCOW2_OP_FLUSH:
+			/* Same as qcow2_complete(): no vreq to kick. */
+			td_complete_request(req->treq, -EIO);
+			free(req); /* not from the pool, see qcow2_queue_flush() */
+			s->returned++;
+			break;
+
+		case QCOW2_OP_COMMIT:
+		case QCOW2_OP_QUERY:
+		case QCOW2_OP_CANCEL_COMMIT:
+			/* The caller frees the request once woken up. */
+			pthread_mutex_lock(&s->commit_lock);
+			req->error = -ENODEV;
+			req->done  = true;
+			pthread_cond_signal(&s->commit_cond);
+			pthread_mutex_unlock(&s->commit_lock);
+			break;
+		}
+
+		pthread_mutex_lock(&s->lock);
+	}
+	pthread_mutex_unlock(&s->lock);
+
+	if (n)
+		DPRINTF("Qcow2: %s: failed %u request(s) queued at close\n",
+			s->name, n);
 }
 
 static void *
@@ -507,6 +569,12 @@ qcow2_open(void *opaque)
 	blk_set_aio_context(conf->blk, qemu_get_aio_context(), &error_abort);
 
 	blk_drain_all();
+
+	/*
+	 * Must run before the bh is deleted: completing a request may queue
+	 * another one (e.g. a barrier flush), which schedules the bh.
+	 */
+	qcow2_fail_queued_requests(s);
 
 	qemu_bh_delete(s->bh);
 
@@ -865,12 +933,44 @@ static void qcow2_complete(void *opaque, int ret)
 #endif
 			break;
 
+		case QCOW2_OP_FLUSH:
+			/*
+			 * A flush carries no vbd request, so it must not go through
+			 * signal_completion(), which dereferences treq.vreq.
+			 */
+			DBG(TLOG_DBG, "%s: flush complete, err: %d\n",
+				req->treq.image->name, req->error);
+			td_complete_request(req->treq, req->error);
+			free(req); /* not from the pool, see qcow2_queue_flush() */
+			s->returned++;
+			break;
+
 		default:
 			ERR(s, req->error, "%s: unknown op: %u",
 				req->treq.image->name, req->op);
 			ASSERT(0 && req->op);
 			break;
 	}
+}
+
+/*
+ * blk_aio_flush() runs bdrv_co_flush() on the qcow2 BlockDriverState:
+ * qcow2_co_flush_to_os() writes the dirty L2/refcount caches, then the
+ * backing file is flushed to stable storage.
+ */
+static inline void
+do_aio_flush(struct qcow2_state *s, struct qcow2_request *req)
+{
+	BlockBackend *blk = s->conf.blk;
+
+	req->aio_inflight++;
+#if DEBUGGING != 0
+	gettimeofday(&req->submit_tv, NULL);
+#endif
+	req->aiocb = blk_aio_flush(blk, qcow2_complete, req);
+
+	s->queued++;
+	TRACE(s);
 }
 
 static inline void
@@ -967,6 +1067,42 @@ static void
 qcow2_queue_write(td_driver_t *driver, td_request_t treq)
 {
 	qcow2_queue(driver, &treq, QCOW2_OP_WRITE);
+}
+
+/*
+ * Flushes don't come from the request pool: unlike reads and writes, which
+ * the VBD retries on -EBUSY, a failed flush fails the guest's barrier, and
+ * the pool is shared with every other user of the image (other rings, the
+ * NBD server). A flush needs no iovec, so allocate it on its own.
+ */
+static void
+qcow2_queue_flush(td_driver_t *driver, td_request_t treq)
+{
+	struct qcow2_state *s = (struct qcow2_state *)driver->data;
+	struct qcow2_request *req;
+
+	DBG(TLOG_DBG, "%s: flush\n", treq.image->name);
+
+	req = calloc(1, sizeof(*req));
+	if (!req) {
+		td_complete_request(treq, -ENOMEM);
+		return;
+	}
+
+	req->state = s;
+	req->treq  = treq;
+	req->op    = QCOW2_OP_FLUSH;
+#if DEBUGGING != 0
+	req->id = -1;
+	gettimeofday(&req->allocate_tv, NULL);
+#endif
+
+	pthread_mutex_lock(&s->lock);
+	QSIMPLEQ_INSERT_TAIL(&s->inflight, req, list);
+	pthread_mutex_unlock(&s->lock);
+
+	qemu_bh_schedule(s->bh);
+	s->schedule++;
 }
 
 int
@@ -1295,6 +1431,7 @@ struct tap_disk tapdisk_qcow = {
 	.td_queue_read      = qcow2_queue_read,
 	.td_queue_block_status = NULL,
 	.td_queue_write     = qcow2_queue_write,
+	.td_queue_flush     = qcow2_queue_flush,
 	.td_get_parent_id   = qcow2_get_parent_id,
 	.td_validate_parent = qcow2_validate_parent,
 	.td_commit          = qcow2_commit,

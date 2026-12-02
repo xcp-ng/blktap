@@ -235,6 +235,13 @@ struct tap_disk {
 	void (*td_queue_read)        (td_driver_t *, td_request_t);
 	void (*td_queue_block_status)(td_driver_t *, td_request_t);
 	void (*td_queue_write)       (td_driver_t *, td_request_t);
+	/*
+	 * Make every previously completed write durable, including any
+	 * driver-side metadata (e.g. qcow2 L2/refcount caches). Completes
+	 * through treq.cb once data and metadata are on stable storage.
+	 * Optional: a NULL method means the driver cannot guarantee this.
+	 */
+	void (*td_queue_flush)       (td_driver_t *, td_request_t);
 	void (*td_debug)             (td_driver_t *);
 	void (*td_stats)             (td_driver_t *, td_stats_t *);
 	int (*td_commit)             (td_driver_t *, const char *);

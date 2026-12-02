@@ -109,6 +109,16 @@ tapdisk_xenblkif_queue_requests(struct td_xenblkif * const blkif,
         blkif_request_t *reqs[], const int nr_reqs);
 
 /**
+ * Retries the flush of a barrier whose previous flush failed (see
+ * barrier.flush_retry). Must be called with blkif->mutex held.
+ *
+ * @returns true if the blkif was destroyed, in which case its mutex was
+ * released and the caller must not touch it any more
+ */
+bool
+tapdisk_xenblkif_barrier_retry_flush(struct td_xenblkif * const blkif);
+
+/**
  * Initilises the intermediate requests of this block interface.
  *
  * @params td_blkif the block interface whose requests must be initialised

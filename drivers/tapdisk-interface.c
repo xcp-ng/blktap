@@ -200,6 +200,49 @@ fail:
 	td_complete_request(treq, err);
 }
 
+bool
+td_image_supports_flush(td_image_t *image)
+{
+	td_driver_t *driver = image ? image->driver : NULL;
+
+	return driver && driver->ops && driver->ops->td_queue_flush;
+}
+
+/*
+ * Flush requests carry no sectors, so the sector-range validation done
+ * for reads/writes does not apply.
+ */
+void
+td_queue_flush(td_image_t *image, td_request_t treq)
+{
+	int err;
+	td_driver_t *driver;
+
+	driver = image->driver;
+	if (!driver) {
+		err = -ENODEV;
+		goto fail;
+	}
+
+	if (!td_flag_test(driver->state, TD_DRIVER_OPEN)) {
+		err = -EBADF;
+		goto fail;
+	}
+
+	if (!driver->ops->td_queue_flush) {
+		EPRINTF("Driver %s does not support flush", driver->name);
+		err = -EOPNOTSUPP;
+		goto fail;
+	}
+
+	driver->ops->td_queue_flush(driver, treq);
+
+	return;
+
+fail:
+	td_complete_request(treq, err);
+}
+
 void
 td_queue_read(td_image_t *image, td_request_t treq)
 {
