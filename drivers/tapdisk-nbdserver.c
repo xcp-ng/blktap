@@ -511,7 +511,9 @@ tapdisk_nbdserver_free_request(td_nbdserver_client_t *client,
 	pthread_mutex_lock(&client->mutex);
 	tapdisk_nbdserver_set_free_request(client, req);
 
-	if (unlikely(client->n_reqs_free == (client->n_reqs / 4)) && !client->paused) {
+	/* after NBD_CMD_DISC, nothing more is read: the client stays masked */
+	if (unlikely(client->n_reqs_free == (client->n_reqs / 4)) && !client->paused &&
+	    client->conn_state != NBD_CONN_STATE_DISCONNECTED) {
 		/* free requests, unmask the events */
 		tapdisk_server_mask_event(client->client_event_id, 0);
 	}
@@ -1191,6 +1193,14 @@ tapdisk_nbdserver_tx_flush(td_nbdserver_client_t *client)
 	}
 
 wait:
+	if (client->conn_state == NBD_CONN_STATE_DISCONNECTED &&
+	    !tapdisk_nbdserver_tx_pending(client) &&
+	    !tapdisk_nbdserver_reqs_pending(client)) {
+		INFO("Replies sent after NBD_CMD_DISC, closing connection");
+		tapdisk_nbdserver_close_client(client);
+		return -1;
+	}
+
 	/*
 	 * The write event is registered at the first reply that can't be sent,
 	 * then kept until the client is freed: masked while there is nothing to
@@ -1770,13 +1780,11 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		/* the payload often comes with the header: try to read it now */
 		goto write_data;
 	case TAPDISK_NBD_CMD_DISC:
-		INFO("Received close message. Sending reconnect header");
-		pthread_mutex_lock(&server->mutex);
-		tapdisk_nbdserver_free_client(client);
-		pthread_mutex_unlock(&server->mutex);
-		INFO("About to send initial connection message");
-		tapdisk_nbdserver_newclient_fd(server, fd, -1, server->style);
-		INFO("Sent initial connection message");
+		/* postpone the close after the flush of the pending replies */
+		INFO("NBD_CMD_DISC: closing the connection once the replies are sent");
+		client->conn_state = NBD_CONN_STATE_DISCONNECTED;
+		tapdisk_server_mask_event(client->client_event_id, 1);
+		tapdisk_nbdserver_tx_flush(client);
 		return;
 	case TAPDISK_NBD_CMD_BLOCK_STATUS:
 		if (!client->structured_reply)
@@ -2294,8 +2302,12 @@ tapdisk_nbdserver_unpause(td_nbdserver_t *server)
 		if (pos->paused == 1) {
 			pthread_mutex_lock(&pos->mutex);
 			pos->paused = 0;
-			/* still masked if it has no free request: see free_request */
-			if (pos->n_reqs_free > 0)
+			/*
+			 * still masked if it has no free request (see free_request),
+			 * or after NBD_CMD_DISC
+			 */
+			if (pos->n_reqs_free > 0 &&
+			    pos->conn_state != NBD_CONN_STATE_DISCONNECTED)
 				tapdisk_server_mask_event(pos->client_event_id, 0);
 			pthread_mutex_unlock(&pos->mutex);
 		}
