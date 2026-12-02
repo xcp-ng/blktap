@@ -45,14 +45,27 @@
 #include "canonpath.h"
 
 /*
- * A new parent block holding up to this many runs of the child is zeroed
- * with vhd_zero_range() before writing the runs; above, writing the whole
+ * A new parent block holding up to this many extents of the child (see
+ * COALESCE_MERGE_GAP) is zeroed with vhd_zero_range() before writing the
+ * extents; above, writing the whole
  * block with its holes zeroed in a single write is cheaper. So it is when
  * zeroing a range means writing zeros: a file system without
  * FALLOC_FL_ZERO_RANGE, or a block device without write zeroes, for which
  * the kernel writes zero pages.
  */
 #define COALESCE_ZERO_MAX_RUNS 16
+
+/*
+ * Runs of a child block separated by at most this many clear sectors are
+ * written to the parent as a single extent, the sectors in between being
+ * filled with the parent data they hold (read in a single I/O) or with
+ * zeros where the parent has none. The guest usually writes 4 KiB at a
+ * time, which leaves the child blocks fragmented in many short runs:
+ * writing them one by one, each as a synchronous direct I/O, is bound by
+ * the IOPS of the storage. Writing a few more sectors costs far less than
+ * another I/O, on a hard drive (a seek) as on a SAN (a round trip).
+ */
+#define COALESCE_MERGE_GAP 256
 
 /* Parent writers, each with one block in flight */
 #define COALESCE_WRITERS 4
@@ -68,7 +81,7 @@ struct coalesce_slot {
 	uint64_t       block;
 	int64_t        count;       /* sectors set, or negative errno */
 	uint32_t       last;        /* end of the last run */
-	uint32_t       nruns;       /* runs of set sectors */
+	uint32_t       nextents;    /* extents written, see COALESCE_MERGE_GAP */
 
 	char          *map;         /* child bitmap */
 	char          *parent_map;  /* parent bitmap, to merge into */
@@ -76,6 +89,7 @@ struct coalesce_slot {
 	char          *buf;
 	char          *bitmap;
 	char          *data;
+	char          *pdata;       /* parent data kept in the extent gaps */
 };
 
 /*
@@ -219,6 +233,35 @@ bitmap_next_run(const char *map, uint32_t spb, uint32_t i, uint32_t *len)
 	return i;
 }
 
+/**
+ * Find the next extent of a block bitmap: runs of set bits separated by
+ * at most COALESCE_MERGE_GAP clear bits
+ *
+ * @param[in] map the bitmap
+ * @param[in] spb the number of sectors per block
+ * @param[in] i the sector to start searching from
+ * @param[out] len the length of the extent found
+ * @return the first sector of the extent, or spb if there is none
+ */
+static uint32_t
+bitmap_next_extent(const char *map, uint32_t spb, uint32_t i, uint32_t *len)
+{
+	uint32_t start, end, next, rlen;
+
+	start = bitmap_next_run(map, spb, i, &rlen);
+	end   = start + rlen;
+
+	while (end < spb) {
+		next = bitmap_next_run(map, spb, end, &rlen);
+		if (next == spb || next - end > COALESCE_MERGE_GAP)
+			break;
+		end = next + rlen;
+	}
+
+	*len = end - start;
+	return start;
+}
+
 static int
 bitmap_full(const char *map, uint32_t spb)
 {
@@ -236,7 +279,9 @@ coalesce_ctx_free(struct coalesce_ctx *c)
 		free(c->slots[i].map);
 		free(c->slots[i].parent_map);
 		free(c->slots[i].buf);
+		free(c->slots[i].pdata);
 		c->slots[i].map = c->slots[i].parent_map = c->slots[i].buf = NULL;
+		c->slots[i].pdata = NULL;
 	}
 	free(c->blocks);
 	c->blocks = NULL;
@@ -355,6 +400,11 @@ coalesce_ctx_init(struct coalesce_ctx *c, vhd_context_t *child,
 			goto fail;
 
 		err = posix_memalign((void **)&s->buf, 4096, size);
+		if (err)
+			goto fail;
+
+		err = posix_memalign((void **)&s->pdata, 4096,
+				     vhd_sectors_to_bytes(child->spb));
 		if (err)
 			goto fail;
 
@@ -490,8 +540,8 @@ coalesce_read_child(struct coalesce_ctx *c, struct coalesce_slot *s)
 		       c->bm_bytes - (vhd->spb >> 3));
 	}
 
-	count    = 0;
-	s->nruns = 0;
+	count       = 0;
+	s->nextents = 0;
 	start = bitmap_next_run(s->map, vhd->spb, 0, &len);
 	if (start == vhd->spb)
 		return 0;
@@ -501,8 +551,14 @@ coalesce_read_child(struct coalesce_ctx *c, struct coalesce_slot *s)
 		if (i == vhd->spb)
 			break;
 		count += len;
-		s->nruns++;
 		end    = i + len;
+	}
+
+	for (i = start; i < vhd->spb; i += len) {
+		i = bitmap_next_extent(s->map, vhd->spb, i, &len);
+		if (i == vhd->spb)
+			break;
+		s->nextents++;
 	}
 
 	off   = vhd_sectors_to_bytes(blk + vhd->bm_secs + start);
@@ -561,6 +617,115 @@ coalesce_write_runs(struct coalesce_ctx *c, struct coalesce_slot *s,
 	return 0;
 }
 
+/* What a merged extent keeps of the parent in the gaps between runs */
+enum coalesce_keep {
+	COALESCE_KEEP_NONE,     /* new parent block: zeros */
+	COALESCE_KEEP_MAP,      /* the sectors set in the parent bitmap */
+	COALESCE_KEEP_ALL,      /* every sector: raw, fixed or full parent */
+};
+
+typedef int (*coalesce_io_fn)(struct coalesce_ctx *, char *,
+			      uint64_t, uint32_t);
+
+static inline int
+coalesce_keep_sector(int keep, const char *pmap, uint32_t i)
+{
+	return keep == COALESCE_KEEP_ALL ||
+		(keep == COALESCE_KEEP_MAP && test_bit(pmap, i));
+}
+
+/*
+ * Write the child block at the given parent sector as extents (see
+ * COALESCE_MERGE_GAP). The sectors of the gaps that the parent must keep
+ * are read from it first, in one I/O per extent, the others are zeroed.
+ * Rewriting them with their own contents leaves the parent consistent
+ * whenever the write gets interrupted, and the zeroed ones stay clear in
+ * the parent bitmap.
+ */
+static int
+coalesce_write_extents(struct coalesce_ctx *c, struct coalesce_slot *s,
+		       int keep, const char *pmap,
+		       coalesce_io_fn read_run, coalesce_io_fn write_run,
+		       uint64_t base)
+{
+	int err;
+	char *data;
+	uint32_t i, j, len, end, first, last, spb = c->child->spb;
+
+	for (i = 0; i < spb; i += len) {
+		i = bitmap_next_extent(s->map, spb, i, &len);
+		if (i == spb)
+			break;
+		end = i + len;
+
+		/* the span of the parent sectors to keep in the gaps */
+		first = end;
+		last  = i;
+		for (j = i; j < end; j++) {
+			if (test_bit(s->map, j) ||
+			    !coalesce_keep_sector(keep, pmap, j))
+				continue;
+			if (first == end)
+				first = j;
+			last = j + 1;
+		}
+
+		if (first < last) {
+			err = read_run(c, s->pdata + vhd_sectors_to_bytes(first),
+				       base + first, last - first);
+			if (err)
+				return err;
+		}
+
+		for (j = i; j < end; j++) {
+			if (test_bit(s->map, j))
+				continue;
+			data = s->data + vhd_sectors_to_bytes(j);
+			if (coalesce_keep_sector(keep, pmap, j))
+				memcpy(data, s->pdata + vhd_sectors_to_bytes(j),
+				       VHD_SECTOR_SIZE);
+			else
+				memset(data, 0, VHD_SECTOR_SIZE);
+		}
+
+		err = write_run(c, s->data + vhd_sectors_to_bytes(i),
+				base + i, len);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static int
+__raw_io_read(int fd, char *buf, uint64_t sec, uint32_t secs)
+{
+	ssize_t ret;
+
+	errno = 0;
+	ret = pread(fd, buf, vhd_sectors_to_bytes(secs),
+		    (off64_t)vhd_sectors_to_bytes(sec));
+	if (ret == vhd_sectors_to_bytes(secs))
+		return 0;
+
+	printf("raw parent: read of 0x%"PRIx64" at 0x%08"PRIx64" returned %zd, "
+	       "errno: %d\n", vhd_sectors_to_bytes(secs),
+	       vhd_sectors_to_bytes(sec), ret, -errno);
+	return (errno ? -errno : -EIO);
+}
+
+/* Raw or fixed parent: sec is the virtual sector */
+static int
+coalesce_read_run_linear(struct coalesce_ctx *c, char *buf,
+			 uint64_t sec, uint32_t secs)
+{
+	if (!c->parent->file)
+		return __raw_io_read(c->parent_fd, buf, sec, secs);
+
+	return vhd_pread(c->parent, buf, vhd_sectors_to_bytes(secs),
+			 vhd_sectors_to_bytes(sec));
+}
+
 /* Raw or fixed parent: sec is the virtual sector */
 static int
 coalesce_write_run_linear(struct coalesce_ctx *c, char *buf,
@@ -579,6 +744,15 @@ coalesce_write_run_io(struct coalesce_ctx *c, char *buf,
 		      uint64_t sec, uint32_t secs)
 {
 	return vhd_io_write(c->parent, buf, sec, secs);
+}
+
+/* Dynamic parent: sec is the sector in the parent file */
+static int
+coalesce_read_run_block(struct coalesce_ctx *c, char *buf,
+			uint64_t sec, uint32_t secs)
+{
+	return vhd_pread(c->parent, buf, vhd_sectors_to_bytes(secs),
+			 vhd_sectors_to_bytes(sec));
 }
 
 /* Dynamic parent: sec is the sector in the parent file */
@@ -641,7 +815,7 @@ coalesce_alloc_parent_block(struct coalesce_ctx *c, struct coalesce_slot *s)
 	 */
 	runs = (!bitmap_full(s->map, parent->spb) &&
 		(c->sparse ||
-		 (zero_range && s->nruns <= COALESCE_ZERO_MAX_RUNS)));
+		 (zero_range && s->nextents <= COALESCE_ZERO_MAX_RUNS)));
 
 	if (runs && !c->sparse) {
 		err = vhd_zero_range(parent, off,
@@ -664,8 +838,15 @@ coalesce_alloc_parent_block(struct coalesce_ctx *c, struct coalesce_slot *s)
 		if (err)
 			return err;
 
-		err = coalesce_write_runs(c, s, coalesce_write_run_block,
-					  max + parent->bm_secs);
+		/* sparse: leave the gaps unallocated, otherwise zeroed */
+		if (c->sparse)
+			err = coalesce_write_runs(c, s, coalesce_write_run_block,
+						  max + parent->bm_secs);
+		else
+			err = coalesce_write_extents(c, s, COALESCE_KEEP_NONE,
+						     NULL, NULL,
+						     coalesce_write_run_block,
+						     max + parent->bm_secs);
 		if (err)
 			return err;
 
@@ -720,14 +901,20 @@ coalesce_merge_parent_block(struct coalesce_ctx *c, struct coalesce_slot *s)
 		vhd_batmap_test(parent, &parent->batmap, s->block));
 	pthread_mutex_unlock(&c->lock);
 
-	err = coalesce_write_runs(c, s, coalesce_write_run_block,
-				  blk + parent->bm_secs);
-	if (err || full)
-		return err;
+	/* the parent bitmap tells which gap sectors to keep */
+	if (!full) {
+		err = vhd_pread(parent, s->parent_map, c->bm_bytes,
+				vhd_sectors_to_bytes(blk));
+		if (err)
+			return err;
+	}
 
-	err = vhd_pread(parent, s->parent_map, c->bm_bytes,
-			vhd_sectors_to_bytes(blk));
-	if (err)
+	err = coalesce_write_extents(c, s,
+				     full ? COALESCE_KEEP_ALL : COALESCE_KEEP_MAP,
+				     s->parent_map, coalesce_read_run_block,
+				     coalesce_write_run_block,
+				     blk + parent->bm_secs);
+	if (err || full)
 		return err;
 
 	changed = 0;
@@ -831,7 +1018,9 @@ vhd_util_coalesce_block(struct coalesce_ctx *c, struct coalesce_slot *s)
 		return -ERANGE;
 
 	if (!parent->file || !vhd_type_dynamic(parent))
-		err = coalesce_write_runs(c, s, coalesce_write_run_linear, sec);
+		err = coalesce_write_extents(c, s, COALESCE_KEEP_ALL, NULL,
+					     coalesce_read_run_linear,
+					     coalesce_write_run_linear, sec);
 	else if (!c->fast)
 		err = coalesce_write_runs(c, s, coalesce_write_run_io, sec);
 	else if (s->block >= parent->bat.entries)
