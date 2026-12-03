@@ -166,6 +166,13 @@ tdnbd_stash_passed_fd(int fd, char *msg, void *data)
 		     sizeof(passed_fds[free_index].id));
 }
 
+static void
+tdnbd_fdreceiver_cb(int fd, int conn_fd, char *msg, void *data)
+{
+	close(conn_fd);
+	tdnbd_stash_passed_fd(fd, msg, data);
+}
+
 static int
 tdnbd_retrieve_passed_fd(const char *name)
 {
@@ -199,7 +206,7 @@ tdnbd_fdreceiver_start()
 			"%s%d", TAPDISK_NBDCLIENT_LISTEN_SOCK_PATH, getpid());
 
 	fdreceiver = td_fdreceiver_start(fdreceiver_path,
-			tdnbd_stash_passed_fd, NULL);
+			tdnbd_fdreceiver_cb, NULL);
 
 }
 
@@ -217,7 +224,7 @@ __cancel_req(int i, struct td_nbd_request *pos, int e)
 	memcpy(handle, pos->nreq.handle, 8);
 	handle[8] = 0;
 	INFO("Entry %d: handle='%s' type=%d, len=%d: %s",
-	     i, handle, ntohl(pos->nreq.type), ntohl(pos->nreq.len), strerror(e));
+	     i, handle, ntohs(pos->nreq.type), ntohl(pos->nreq.len), strerror(e));
 
 	if (pos->timeout_event >= 0) {
 		tapdisk_server_unregister_event(pos->timeout_event);
@@ -328,12 +335,12 @@ tdnbd_writer_cb(event_id_t eb, char mode, void *data)
 		if (tdnbd_write_some(prv->socket, &pos->header) > 0)
 			return;
 
-		if (ntohl(pos->nreq.type) == TAPDISK_NBD_CMD_WRITE) {
+		switch (ntohs(pos->nreq.type)) {
+		case TAPDISK_NBD_CMD_WRITE:
 			if (tdnbd_write_some(prv->socket, &pos->body) > 0)
 				return;
-		}
-
-		if (ntohl(pos->nreq.type) == TAPDISK_NBD_CMD_DISC) {
+			break;
+		case TAPDISK_NBD_CMD_DISC:
 			INFO("sent close request");
 			/*
 			 * We don't expect a response from a DISC, so move the
@@ -342,8 +349,10 @@ tdnbd_writer_cb(event_id_t eb, char mode, void *data)
 			list_move(&pos->queue, &prv->free_reqs);
 			prv->nr_free_count++;
 			prv->closed = 2;
-		} else {
+			break;
+		default:
 			list_move(&pos->queue, &prv->sent_reqs);
+			break;
 		}
 	}
 
@@ -409,7 +418,8 @@ tdnbd_queue_request(struct tdnbd_data *prv, int type, uint64_t offset,
 	req->timeout_event = -1;
 
 	req->nreq.magic = htonl(NBD_REQUEST_MAGIC);
-	req->nreq.type = htonl(type);
+	req->nreq.flags = 0;
+	req->nreq.type = htons(type);
 	req->nreq.from = htonll(offset);
 	req->nreq.len = htonl(length);
 	req->header.buffer = (char *)&req->nreq;
@@ -479,7 +489,7 @@ tdnbd_reader_cb(event_id_t eb, char mode, void *data)
 		}
 	}
 
-	switch(ntohl(prv->curr_reply_req->nreq.type)) {
+	switch(ntohs(prv->curr_reply_req->nreq.type)) {
 	case TAPDISK_NBD_CMD_READ:
 		rc = tdnbd_read_some(prv->socket,
 				&prv->curr_reply_req->body);
@@ -502,7 +512,7 @@ tdnbd_reader_cb(event_id_t eb, char mode, void *data)
 		break;
 	default:
 		ERROR("Unhandled request response: %d",
-				ntohl(prv->curr_reply_req->nreq.type));
+				ntohs(prv->curr_reply_req->nreq.type));
 		do_disable = 1;
 		return;
 	} 

@@ -1050,6 +1050,8 @@ tapdisk_vbd_pause(td_vbd_t *vbd)
 		tapdisk_nbdserver_pause(vbd->nbdserver, log);
 	if (vbd->nbdserver_new)
 		tapdisk_nbdserver_pause(vbd->nbdserver_new, log);
+	if (vbd->nbdserver_new_nohk)
+		tapdisk_nbdserver_pause(vbd->nbdserver_new_nohk, log);
 
 	list_for_each_entry(blkif, &vbd->rings, entry)
 		tapdisk_xenblkif_suspend(blkif);
@@ -1139,10 +1141,11 @@ resume_failed:
 		tapdisk_nbdserver_unpause(vbd->nbdserver);
 	if (vbd->nbdserver_new)
 		tapdisk_nbdserver_unpause(vbd->nbdserver_new);
+	if (vbd->nbdserver_new_nohk)
+		tapdisk_nbdserver_unpause(vbd->nbdserver_new_nohk);
 
-    list_for_each_entry(blkif, &vbd->rings, entry)
+	list_for_each_entry(blkif, &vbd->rings, entry)
 		tapdisk_xenblkif_resume(blkif);
-
 
 	DBG(TLOG_DBG, "state checked\n");
 
@@ -2050,37 +2053,61 @@ tapdisk_vbd_start_nbdservers(td_vbd_t *vbd)
 	int err;
 
 	err = tapdisk_vbd_get_disk_info(vbd, &info);
-
 	if (err)
 		return err;
 
 	vbd->nbdserver = tapdisk_nbdserver_alloc(vbd, info, TAPDISK_NBD_PROTOCOL_OLD);
 	if (!vbd->nbdserver) {
 		EPRINTF("Error starting nbd server");
-		return -1;
+		goto fail_alloc;
 	}
 	err = tapdisk_nbdserver_listen_unix(vbd->nbdserver);
 	if (err) {
-		tapdisk_nbdserver_free(vbd->nbdserver);
 		EPRINTF("failed to listen on the UNIX domain socket: %s\n",
 				strerror(-err));
-		return err;
+		goto fail;
 	}
 
 	vbd->nbdserver_new = tapdisk_nbdserver_alloc(vbd, info, TAPDISK_NBD_PROTOCOL_NEW);
 	if (!vbd->nbdserver_new) {
 		EPRINTF("Error starting new-style nbd server");
-		return -1;
+		goto fail_alloc;
 	}
 	err = tapdisk_nbdserver_listen_unix(vbd->nbdserver_new);
 	if (err) {
-		tapdisk_nbdserver_free(vbd->nbdserver_new);
 		EPRINTF("failed to listen on the UNIX domain socket: %s\n",
 				strerror(-err));
-		return err;
+		goto fail;
 	}
 
+	vbd->nbdserver_new_nohk = tapdisk_nbdserver_alloc(vbd, info, TAPDISK_NBD_PROTOCOL_NEW_NOHK);
+	if (!vbd->nbdserver_new_nohk) {
+		EPRINTF("Error starting new-style (optimized) nbd server");
+		goto fail_alloc;
+	}
+	/*
+	 * The server without negotiation counts its sessions in the stats of
+	 * the newstyle server, which must be freed after it.
+	 */
+	vbd->nbdserver_new_nohk->nbd_stats.stats = vbd->nbdserver_new->nbd_stats.stats;
 	return 0;
+
+fail_alloc:
+	err = -1;
+fail:
+	if (vbd->nbdserver_new_nohk) {
+		tapdisk_nbdserver_free(vbd->nbdserver_new_nohk);
+		vbd->nbdserver_new_nohk = NULL;
+	}
+	if (vbd->nbdserver_new) {
+		tapdisk_nbdserver_free(vbd->nbdserver_new);
+		vbd->nbdserver_new = NULL;
+	}
+	if (vbd->nbdserver) {
+		tapdisk_nbdserver_free(vbd->nbdserver);
+		vbd->nbdserver = NULL;
+	}
+	return err;
 }
 
 

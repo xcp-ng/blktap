@@ -38,6 +38,7 @@ typedef struct td_nbdserver_client td_nbdserver_client_t;
 #include "blktap2.h"
 #include "tapdisk-vbd.h"
 #include "list.h"
+#include "tapdisk-protocol-new.h"
 #include <sys/un.h>
 #include <stdbool.h>
 
@@ -58,12 +59,14 @@ enum {
 
 typedef enum nbd_protocol_style {
 	TAPDISK_NBD_PROTOCOL_OLD = 0,
-	TAPDISK_NBD_PROTOCOL_NEW
+	TAPDISK_NBD_PROTOCOL_NEW,
+	TAPDISK_NBD_PROTOCOL_NEW_NOHK
 } nbd_protocol_style_t;
 
 struct nbd_request {
 	uint32_t magic;
-	uint32_t type;	
+	uint16_t flags;
+	uint16_t type;
 	char handle[8];
 	uint64_t from;
 	uint32_t len;
@@ -77,11 +80,15 @@ struct nbd_reply {
 
 
 #define TAPDISK_NBDSERVER_MAX_PATH_LEN 256
-#define TAPDISK_NBDCLIENT_LISTEN_SOCK_PATH BLKTAP2_CONTROL_DIR"/nbdclient"
-#define TAPDISK_NBDSERVER_OLD_LISTEN_SOCK_PATH BLKTAP2_CONTROL_DIR"/nbdserver"
-#define TAPDISK_NBDSERVER_NEW_LISTEN_SOCK_PATH BLKTAP2_CONTROL_DIR"/nbdserver-new"
-#define TAPDISK_NBDSERVER_OLD_SOCK_PATH BLKTAP2_CONTROL_DIR"/nbd-old"
-#define TAPDISK_NBDSERVER_NEW_SOCK_PATH BLKTAP2_CONTROL_DIR"/nbd"
+
+#define TAPDISK_NBDCLIENT_LISTEN_SOCK_PATH     BLKTAP2_CONTROL_DIR"/nbdclient"
+
+#define TAPDISK_NBDSERVER_OLD_LISTEN_SOCK_PATH      BLKTAP2_CONTROL_DIR"/nbdserver"
+#define TAPDISK_NBDSERVER_NEW_LISTEN_SOCK_PATH      BLKTAP2_CONTROL_DIR"/nbdserver-new"
+#define TAPDISK_NBDSERVER_NEW_NOHK_LISTEN_SOCK_PATH BLKTAP2_CONTROL_DIR"/nbdserver-new-nohk"
+
+#define TAPDISK_NBDSERVER_OLD_SOCK_PATH             BLKTAP2_CONTROL_DIR"/nbd-old"
+#define TAPDISK_NBDSERVER_NEW_SOCK_PATH             BLKTAP2_CONTROL_DIR"/nbd"
 
 struct td_nbdserver {
 	td_vbd_t               *vbd;
@@ -150,7 +157,51 @@ struct td_nbdserver_client {
 	 */
 	bool                    structured_reply;
 
+	/* the client asked for no zeroes in the reply to NBD_OPT_EXPORT_NAME */
+	bool                    no_zeroes;
+
+	/*
+	 * Handshake, received without blocking like the requests: the client
+	 * flags, then each option header and its payload, and the bytes of the
+	 * current one received so far.
+	 */
+	union {
+		uint32_t                cflags;
+		struct nbd_new_option   opt;
+	}                       hs_hdr;
+	size_t                  hs_got;
+	char                   *hs_payload;
+	int                     hs_n_options;
+
+	/* handshake replies not sent yet: sent before the transmission replies */
+	char                   *hs_out;
+	size_t                  hs_out_len;
+	size_t                  hs_out_sent;
+
 	int                     max_used_reqs;
+
+	/**
+	 * Connection the client_fd was handed over on, to be closed when the
+	 * client is freed so that the sender can tell when the session ends
+	 */
+	int                     handoff_fd;
+
+	/**
+	 * Connection tracking
+	 */
+	unsigned int            conn_state;
+	td_vbd_request_t        *conn_state_vreq;
+
+	/* request header being received, and bytes received so far */
+	struct nbd_request      req_hdr;
+	size_t                  req_hdr_got;
+	/* bytes of the write payload of conn_state_vreq received so far */
+	size_t                  write_got;
+
+	/* replies not fully sent yet, and the event waiting for the socket to be
+	 * writable: registered at the first blocked send, masked when idle */
+	struct list_head        tx_queue;
+	event_id_t              tx_event_id;
 };
 
 td_nbdserver_t *tapdisk_nbdserver_alloc(td_vbd_t *, td_disk_info_t, nbd_protocol_style_t);
@@ -202,13 +253,12 @@ int tapdisk_nbdserver_reqs_pending(td_nbdserver_client_t *client);
 int tapdisk_nbdserver_server_reqs_pending(td_nbdserver_t *server);
 
 int tapdisk_nbdserver_new_protocol_handshake(td_nbdserver_client_t *client, int);
-void tapdisk_nbdserver_handshake_cb(event_id_t, char, void*);
 
 /**
  * Send and receive from the NBD socket
  */
 int recv_fully_or_fail(int f, void *buf, size_t len);
-int send_fully_or_fail(int f, void *buf, size_t len);
+int send_fully_or_fail(int f, const void *buf, size_t len);
 
 void free_extents(struct tapdisk_extents *extents);
 

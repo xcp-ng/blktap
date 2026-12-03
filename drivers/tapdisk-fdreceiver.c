@@ -56,7 +56,7 @@ static void
 td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 {
 	struct td_fdreceiver *fdreceiver = data;
-	int ret,  cv_flags = 0, *fdp, fd = -1;
+	int ret,  cv_flags = 0, *fdp, fd = -1, conn_fd;
 	long numbytes;
 	char *iobuf;
 	char buf[CMSG_SPACE(sizeof(fd))];
@@ -70,7 +70,7 @@ td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 	iobuf = malloc(numbytes);
 	if (!iobuf) {
 		ERROR("Failed to allocate iobuf");
-		return;
+		goto fail;
 	}
 	bzero(iobuf, numbytes);
 
@@ -86,10 +86,9 @@ td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 	msg.msg_controllen = sizeof(buf);
 
 	ret = recvmsg(fdreceiver->client_fd, &msg, cv_flags);
-
 	if (ret == -1) {
 		ERROR("Failed to receive the message: %d", ret);
-		goto out;
+		goto fail;
 	}
 
 	if (ret > 0 && msg.msg_controllen > 0) {
@@ -107,11 +106,7 @@ td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 
 	INFO("Received fd %d with message: %s", fd, iobuf);
 
-	/*
-	 * We're done with this connection, it was only transiently used to
-	 * connect the client
-	 */
-	close(fdreceiver->client_fd);
+	conn_fd = fdreceiver->client_fd;
 	fdreceiver->client_fd = -1;
 
 	tapdisk_server_unregister_event(fdreceiver->client_event_id);
@@ -119,11 +114,23 @@ td_fdreceiver_recv_fd(event_id_t id, char mode, void *data)
 
 	/*
 	 * It is the responsibility of this callback function to arrange that
-	 * the fd is eventually closed
+	 * the fd and conn_fd are eventually closed
 	 */
-	if (fd >= 0) {
-		fdreceiver->callback(fd, iobuf, fdreceiver->callback_data);
+	if (fd >= 0)
+		fdreceiver->callback(fd, conn_fd, iobuf,
+				fdreceiver->callback_data);
+	else
+		close(conn_fd);
+
+	goto out;
+
+fail:
+	if (fdreceiver->client_event_id >= 0) {
+		tapdisk_server_unregister_event(fdreceiver->client_event_id);
+		fdreceiver->client_event_id = -1;
 	}
+	close(fdreceiver->client_fd);
+	fdreceiver->client_fd = -1;
 out:
 	free(iobuf);
 }
@@ -192,7 +199,7 @@ td_fdreceiver_stop(struct td_fdreceiver *fdreceiver)
 }
 
 struct td_fdreceiver *
-td_fdreceiver_start(char *path, fd_cb_t callback, void *data)
+td_fdreceiver_start(const char *path, fd_cb_t callback, void *data)
 {
 	int s = -1;
 	struct sockaddr_un local;
@@ -239,7 +246,6 @@ td_fdreceiver_start(char *path, fd_cb_t callback, void *data)
 	len = strlen(local.sun_path) + sizeof(local.sun_family);
 
 	s = socket(AF_UNIX, SOCK_STREAM, 0);
-
 	if (s < 0) {
 		ERROR("td_fdreceiver_start: error creating socket "
 				"(path=%s)", path);
