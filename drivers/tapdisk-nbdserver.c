@@ -74,6 +74,12 @@
 #define NBD_SERVER_NUM_REQS 8
 
 /*
+ * Clients of a VBD, its NBD servers together: with NBD_SERVER_NUM_REQS requests
+ * of NBD_INFO_BLOCK_SIZE_MAX each, 4 * 8 * 2 MiB = 64 MiB of buffers at most
+ */
+#define NBD_SERVER_MAX_CLIENTS 4
+
+/*
  * The requests must be sector-aligned: see tapdisk_nbdserver_clientcb().
  *
  * The max is one VHD block, below the 32 MiB that the protocol lets a client
@@ -1543,6 +1549,35 @@ tapdisk_nbdserver_old_protocol_handshake(td_nbdserver_client_t *client)
 	return 0;
 }
 
+static unsigned int
+tapdisk_nbdserver_count_clients(td_nbdserver_t *server)
+{
+	td_nbdserver_client_t *client;
+	unsigned int n = 0;
+
+	if (!server)
+		return 0;
+
+	pthread_mutex_lock(&server->mutex);
+	list_for_each_entry(client, &server->clients, clientlist)
+		n++;
+	pthread_mutex_unlock(&server->mutex);
+
+	return n;
+}
+
+/*
+ * The clients of all the NBD servers of the VBD, including the dead ones
+ * whose requests are still in flight: they hold their buffers.
+ */
+static unsigned int
+tapdisk_nbdserver_vbd_clients(td_vbd_t *vbd)
+{
+	return tapdisk_nbdserver_count_clients(vbd->nbdserver) +
+	       tapdisk_nbdserver_count_clients(vbd->nbdserver_new) +
+	       tapdisk_nbdserver_count_clients(vbd->nbdserver_new_nohk);
+}
+
 /*
  * A new connection: allocates the client, sends the negotiation of the style,
  * then waits for the client with its event.
@@ -1552,12 +1587,23 @@ tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd, int conn_fd,
 			       nbd_protocol_style_t style)
 {
 	td_nbdserver_client_t *client;
+	unsigned int n_clients;
 	int rc = -1;
 
 	ASSERT(server);
 	ASSERT(new_fd >= 0);
 
 	INFO("Got a new client!");
+
+	n_clients = tapdisk_nbdserver_vbd_clients(server->vbd);
+	if (n_clients >= NBD_SERVER_MAX_CLIENTS) {
+		ERR("Refusing the new client: %u clients already, %u at most",
+		    n_clients, NBD_SERVER_MAX_CLIENTS);
+		if (conn_fd >= 0)
+			close(conn_fd);
+		close(new_fd);
+		return;
+	}
 
 	INFO("About to alloc client");
 	client = tapdisk_nbdserver_alloc_client(server);
