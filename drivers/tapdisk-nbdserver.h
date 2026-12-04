@@ -195,6 +195,16 @@ struct td_nbdserver_client {
 	/* request header being received, and bytes received so far */
 	struct nbd_request      req_hdr;
 	size_t                  req_hdr_got;
+
+	/*
+	 * Bytes of the requests in flight, and whether the header in req_hdr is
+	 * of a request that doesn't fit yet: it is processed again by
+	 * resume_event_id when a request completes
+	 */
+	size_t                  inflight_bytes;
+	bool                    hdr_held;
+	event_id_t              resume_event_id;
+
 	/* bytes of the write payload of conn_state_vreq received so far */
 	size_t                  write_got;
 

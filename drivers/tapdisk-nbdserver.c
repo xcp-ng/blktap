@@ -74,24 +74,32 @@
 #define NBD_SERVER_NUM_REQS 8
 
 /*
- * Clients of a VBD, its NBD servers together: with NBD_SERVER_NUM_REQS requests
- * of NBD_INFO_BLOCK_SIZE_MAX each, 4 * 8 * 2 MiB = 64 MiB of buffers at most
+ * Clients of a VBD, its NBD servers together: with NBD_SERVER_CLIENT_MAX_BYTES
+ * in flight each, 4 * 32 MiB = 128 MiB, plus the buffers kept between two
+ * requests (see NBD_SERVER_KEPT_BUFFER_MAX)
  */
 #define NBD_SERVER_MAX_CLIENTS 4
 
 /*
  * The requests must be sector-aligned: see tapdisk_nbdserver_clientcb().
  *
- * The max is one VHD block, below the 32 MiB that the protocol lets a client
- * assume. The VHD driver splits a request into one sub-request per range of
- * its bitmap, taken from a fixed pool of 352: a request needing more
- * sub-requests than the pool holds fails with EBUSY and is retried whole
- * until it times out, at 90% CPU. On a VHD with every other 4 KiB written,
- * a request of 32 MiB never completes.
+ * The max announced is the size of a VHD block, what a client negotiating
+ * the block sizes keeps 8 of in flight. The requests up to 32 MiB are
+ * accepted anyway: a client that doesn't negotiate them, like those handed
+ * over by xapi-nbd, may assume this default of the protocol.
  */
 #define NBD_INFO_BLOCK_SIZE_MIN   512
 #define NBD_INFO_BLOCK_SIZE_PREF  4096
 #define NBD_INFO_BLOCK_SIZE_MAX   (2 * MEGABYTES)
+#define NBD_SERVER_MAX_REQUEST    (32 * MEGABYTES)
+
+/*
+ * Bytes of the requests in flight of a client: a request that doesn't fit waits
+ * for the others to complete, its header received, the client no longer read.
+ * A request with none in flight always fits: one of NBD_SERVER_MAX_REQUEST is
+ * alone in flight.
+ */
+#define NBD_SERVER_CLIENT_MAX_BYTES (32 * MEGABYTES)
 
 /*
  * The reads and writes are queued in parts of 256 KiB, each one a request of the
@@ -101,7 +109,7 @@
  * 256 at most, and the parts in flight complete while the others wait.
  */
 #define NBD_SERVER_PART_SIZE      (256 * 1024)
-#define NBD_SERVER_MAX_PARTS      (NBD_INFO_BLOCK_SIZE_MAX / NBD_SERVER_PART_SIZE)
+#define NBD_SERVER_MAX_PARTS      (NBD_SERVER_MAX_REQUEST / NBD_SERVER_PART_SIZE)
 
 /* buffers up to this size are kept: NBD_SERVER_NUM_REQS (8) per client => 32 MiB at most */
 #define NBD_SERVER_KEPT_BUFFER_MAX (4 * MEGABYTES)
@@ -197,6 +205,14 @@ nbdreq_buffer_put(td_nbdserver_req_t *req)
 		req->buf = NULL;
 		req->buf_size = 0;
 	}
+}
+
+/* Whether a request of len bytes fits in NBD_SERVER_CLIENT_MAX_BYTES */
+static bool
+nbdreq_fits(td_nbdserver_client_t *client, size_t len)
+{
+	return client->inflight_bytes == 0 ||
+	       client->inflight_bytes + len <= NBD_SERVER_CLIENT_MAX_BYTES;
 }
 
 static void
@@ -529,15 +545,54 @@ tapdisk_nbdserver_set_free_request(td_nbdserver_client_t *client,
 	client->reqs_free[client->n_reqs_free++] = req;
 }
 
+static void
+tapdisk_nbdserver_resume_cb(event_id_t id, char mode, void *data)
+{
+	td_nbdserver_client_t *client = data;
+
+	tapdisk_server_unregister_event(client->resume_event_id);
+	client->resume_event_id = -1;
+
+	/* unpause resumes it */
+	if (client->hdr_held && !client->paused && client->client_event_id >= 0)
+		tapdisk_nbdserver_clientcb(client->client_event_id,
+					   SCHEDULER_POLL_READ_FD, client);
+}
+
+/*
+ * Processes the held request header at the next round of the scheduler: the
+ * client event can't, the socket may have nothing more to read.
+ */
+static void
+tapdisk_nbdserver_resume(td_nbdserver_client_t *client)
+{
+	if (client->resume_event_id >= 0 || client->paused ||
+	    client->client_event_id < 0)
+		return;
+
+	client->resume_event_id = tapdisk_server_register_event(
+			SCHEDULER_POLL_TIMEOUT, -1, TV_ZERO,
+			tapdisk_nbdserver_resume_cb, client);
+	if (client->resume_event_id < 0) {
+		ERR("Error registering the resume event of a client: %d",
+		    client->resume_event_id);
+		client->resume_event_id = -1;
+	}
+}
+
 void
 tapdisk_nbdserver_free_request(td_nbdserver_client_t *client,
 			       td_nbdserver_req_t *req, bool free_client_if_dead)
 {
 	pthread_mutex_lock(&client->mutex);
 	tapdisk_nbdserver_set_free_request(client, req);
+	client->inflight_bytes -= (size_t)req->iov.secs << SECTOR_SHIFT;
 
+	/* the held request may fit now: see nbdreq_fits() */
+	if (unlikely(client->hdr_held))
+		tapdisk_nbdserver_resume(client);
 	/* after NBD_CMD_DISC, nothing more is read: the client stays masked */
-	if (unlikely(client->n_reqs_free == (client->n_reqs / 4)) && !client->paused &&
+	else if (unlikely(client->n_reqs_free == (client->n_reqs / 4)) && !client->paused &&
 	    client->conn_state != NBD_CONN_STATE_DISCONNECTED) {
 		/* free requests, unmask the events */
 		tapdisk_server_mask_event(client->client_event_id, 0);
@@ -1021,6 +1076,7 @@ tapdisk_nbdserver_alloc_client(td_nbdserver_t *server)
 
 	client->client_fd = -1;
 	client->client_event_id = -1;
+	client->resume_event_id = -1;
 	client->tx_event_id = -1;
 	INIT_LIST_HEAD(&client->tx_queue);
 	client->server = server;
@@ -1060,6 +1116,12 @@ tapdisk_nbdserver_free_client(td_nbdserver_client_t *client)
 
 	if (client->client_event_id >= 0)
 		tapdisk_nbdserver_disable_client(client);
+
+	client->hdr_held = false;
+	if (client->resume_event_id >= 0) {
+		tapdisk_server_unregister_event(client->resume_event_id);
+		client->resume_event_id = -1;
+	}
 
 	/* the replies not sent yet are dropped, their requests released */
 	tapdisk_nbdserver_tx_drop(client);
@@ -1709,6 +1771,11 @@ static td_vbd_request_t *create_request_vreq(
 	vreq->name = req->id;
 	vreq->vbd = server->vbd;
 
+	/* until tapdisk_nbdserver_free_request() */
+	pthread_mutex_lock(&client->mutex);
+	client->inflight_bytes += len;
+	pthread_mutex_unlock(&client->mutex);
+
 	return vreq;
 
 fail:
@@ -1719,8 +1786,8 @@ failreq:
 
 
 /*
- * A request must respect what the server announces: its offset and length
- * aligned on the min block size, its length not above the max block size,
+ * A request must respect the limits of the server: its offset and length
+ * aligned on the min block size, its length not above NBD_SERVER_MAX_REQUEST,
  * and no command flag but REQ_ONE on a block status.
  */
 static int
@@ -1737,12 +1804,11 @@ tapdisk_nbdserver_check_request(td_nbdserver_client_t *client,
 	}
 
 	/*
-	 * The max block size is enforced for every client, even one that didn't
-	 * ask for it with NBD_INFO_BLOCK_SIZE, which may assume the default of the
-	 * protocol, 32 MiB: see NBD_INFO_BLOCK_SIZE_MAX for why it is lower.
-	 * The length of a block status is a hint: it is shortened.
+	 * Up to the default max of the protocol, above the one announced: see
+	 * NBD_SERVER_MAX_REQUEST. The length of a block status is a hint: it is
+	 * shortened.
 	 */
-	if (request->type != TAPDISK_NBD_CMD_BLOCK_STATUS && len > NBD_INFO_BLOCK_SIZE_MAX)
+	if (request->type != TAPDISK_NBD_CMD_BLOCK_STATUS && len > NBD_SERVER_MAX_REQUEST)
 		return -EINVAL;
 
 	if (request->flags & ~flags) {
@@ -1781,8 +1847,8 @@ tapdisk_nbdserver_queue_request(td_nbdserver_t *server, td_nbdserver_req_t *req)
 	int secs = vreq->iov->secs;
 	int i, n;
 
-	_Static_assert(NBD_INFO_BLOCK_SIZE_MAX % NBD_SERVER_PART_SIZE == 0,
-		       "the max block size must be a multiple of the part size");
+	_Static_assert(NBD_SERVER_MAX_REQUEST % NBD_SERVER_PART_SIZE == 0,
+		       "the max request size must be a multiple of the part size");
 
 	if ((vreq->op != TD_OP_READ && vreq->op != TD_OP_WRITE) || secs <= part_secs) {
 		tapdisk_vbd_queue_request(server->vbd, vreq);
@@ -1856,20 +1922,24 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		goto fail;
 	}
 
-	rc = recv_some(fd, &client->req_hdr, sizeof(client->req_hdr), &client->req_hdr_got);
-	if (rc < 0) {
-		if (rc == -ECONNRESET && client->req_hdr_got == 0)
-			INFO("Client closed the connection");
-		else
-			ERR("failed to receive a request (%zu/%zu bytes): %s. Closing connection",
-			    client->req_hdr_got, sizeof(client->req_hdr), strerror(-rc));
-		goto fail;
+	/* a header held is already received: see nbdreq_fits() */
+	if (!client->hdr_held) {
+		rc = recv_some(fd, &client->req_hdr, sizeof(client->req_hdr),
+			       &client->req_hdr_got);
+		if (rc < 0) {
+			if (rc == -ECONNRESET && client->req_hdr_got == 0)
+				INFO("Client closed the connection");
+			else
+				ERR("failed to receive a request (%zu/%zu bytes): %s. Closing connection",
+				    client->req_hdr_got, sizeof(client->req_hdr), strerror(-rc));
+			goto fail;
+		}
+		if (rc == 0)
+			return;
+		client->req_hdr_got = 0;
 	}
-	if (rc == 0)
-		return;
 
 	request = client->req_hdr;
-	client->req_hdr_got = 0;
 
 	if (request.magic != htonl(NBD_REQUEST_MAGIC)) {
 		ERR("Not enough magic, %X", request.magic);
@@ -1882,6 +1952,29 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 	len = ntohl(request.len);
 	if (tapdisk_nbdserver_check_request(client, &request, len) < 0)
 		goto fail;
+
+	/* the buffer of a block status is limited to 2 MiB */
+	if (request.type == TAPDISK_NBD_CMD_BLOCK_STATUS && len > 2 * MEGABYTES)
+		len = 2 * MEGABYTES;
+
+	if (request.type == TAPDISK_NBD_CMD_READ ||
+	    request.type == TAPDISK_NBD_CMD_WRITE ||
+	    request.type == TAPDISK_NBD_CMD_BLOCK_STATUS) {
+		pthread_mutex_lock(&client->mutex);
+		if (!nbdreq_fits(client, len)) {
+			/* nothing more read until a request in flight completes */
+			client->hdr_held = true;
+			tapdisk_server_mask_event(client->client_event_id, 1);
+			pthread_mutex_unlock(&client->mutex);
+			return;
+		}
+		if (client->hdr_held) {
+			/* masked again by alloc_request if it was the last free request */
+			client->hdr_held = false;
+			tapdisk_server_mask_event(client->client_event_id, 0);
+		}
+		pthread_mutex_unlock(&client->mutex);
+	}
 
 	switch(request.type) {
 	case TAPDISK_NBD_CMD_READ:
@@ -1921,11 +2014,6 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 	case TAPDISK_NBD_CMD_BLOCK_STATUS:
 		if (!client->structured_reply)
 			ERR("NBD_CMD_BLOCK_STATUS: when not in structured reply");
-
-		if (len > 2 * MEGABYTES) {
-			/* limit request to 2MB */
-			len = 2 * MEGABYTES;
-		}
 
 		vreq = create_request_vreq(client, request, len);
 		if (!vreq) {
@@ -2431,9 +2519,11 @@ tapdisk_nbdserver_unpause(td_nbdserver_t *server)
 			pos->paused = 0;
 			/*
 			 * still masked if it has no free request (see free_request),
-			 * or after NBD_CMD_DISC
+			 * after NBD_CMD_DISC, or with a request header held
 			 */
-			if (pos->n_reqs_free > 0 &&
+			if (pos->hdr_held)
+				tapdisk_nbdserver_resume(pos);
+			else if (pos->n_reqs_free > 0 &&
 			    pos->conn_state != NBD_CONN_STATE_DISCONNECTED)
 				tapdisk_server_mask_event(pos->client_event_id, 0);
 			pthread_mutex_unlock(&pos->mutex);
