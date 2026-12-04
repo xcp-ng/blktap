@@ -93,6 +93,16 @@
 #define NBD_INFO_BLOCK_SIZE_PREF  4096
 #define NBD_INFO_BLOCK_SIZE_MAX   (2 * MEGABYTES)
 
+/*
+ * The reads and writes are queued in parts of 256 KiB, each one a request of the
+ * VBD retried on its own. With every other sector allocated, the VHD driver
+ * needs one sub-request per KiB: 2048 for 2 MiB, more than its pool of 352, so
+ * a request of 2 MiB would be retried whole until it times out. A part needs
+ * 256 at most, and the parts in flight complete while the others wait.
+ */
+#define NBD_SERVER_PART_SIZE      (256 * 1024)
+#define NBD_SERVER_MAX_PARTS      (NBD_INFO_BLOCK_SIZE_MAX / NBD_SERVER_PART_SIZE)
+
 /* buffers up to this size are kept: NBD_SERVER_NUM_REQS (8) per client => 32 MiB at most */
 #define NBD_SERVER_KEPT_BUFFER_MAX (4 * MEGABYTES)
 
@@ -132,6 +142,13 @@ struct td_nbdserver_req {
 	char                    id[16];
 	uint16_t                flags;
 	struct td_iovec         iov;
+
+	/* a read or write larger than a part: see tapdisk_nbdserver_queue_request() */
+	td_vbd_request_t        parts[NBD_SERVER_MAX_PARTS];
+	struct td_iovec         parts_iov[NBD_SERVER_MAX_PARTS];
+	int                     parts_pending;
+	int                     parts_error;
+
 	/* data buffer kept between two uses of this request */
 	void                   *buf;
 	size_t                  buf_size;
@@ -1736,6 +1753,73 @@ tapdisk_nbdserver_check_request(td_nbdserver_client_t *client,
 	return 0;
 }
 
+/*
+ * A part of a request completed: the request completes with its last part,
+ * with the error of the first part that failed.
+ */
+static void
+tapdisk_nbdserver_part_cb(td_vbd_request_t *part, int error, void *token, int final)
+{
+	td_nbdserver_req_t *req = part->data;
+
+	if (error && !req->parts_error)
+		req->parts_error = error;
+
+	if (--req->parts_pending == 0)
+		req->vreq.cb(&req->vreq, req->parts_error, token, final);
+}
+
+/*
+ * Queues a request to the VBD, a read or write larger than a part in parts of
+ * NBD_SERVER_PART_SIZE: see NBD_SERVER_PART_SIZE.
+ */
+static void
+tapdisk_nbdserver_queue_request(td_nbdserver_t *server, td_nbdserver_req_t *req)
+{
+	td_vbd_request_t *vreq = &req->vreq;
+	const int part_secs = NBD_SERVER_PART_SIZE >> SECTOR_SHIFT;
+	int secs = vreq->iov->secs;
+	int i, n;
+
+	_Static_assert(NBD_INFO_BLOCK_SIZE_MAX % NBD_SERVER_PART_SIZE == 0,
+		       "the max block size must be a multiple of the part size");
+
+	if ((vreq->op != TD_OP_READ && vreq->op != TD_OP_WRITE) || secs <= part_secs) {
+		tapdisk_vbd_queue_request(server->vbd, vreq);
+		return;
+	}
+
+	n = (secs + part_secs - 1) / part_secs;
+	ASSERT(n <= NBD_SERVER_MAX_PARTS);
+
+	/* the callback of the request measures its time from now */
+	gettimeofday(&vreq->ts, NULL);
+	req->parts_pending = n;
+	req->parts_error = 0;
+
+	for (i = 0; i < n; i++) {
+		td_vbd_request_t *part = &req->parts[i];
+		struct td_iovec *iov = &req->parts_iov[i];
+		int done = i * part_secs;
+
+		iov->base = (char *)vreq->iov->base + ((size_t)done << SECTOR_SHIFT);
+		iov->secs = secs - done < part_secs ? secs - done : part_secs;
+
+		memset(part, 0, sizeof(*part));
+		part->op = vreq->op;
+		part->sec = vreq->sec + done;
+		part->iov = iov;
+		part->iovcnt = 1;
+		part->cb = tapdisk_nbdserver_part_cb;
+		part->token = vreq->token;
+		part->data = req;
+		part->name = vreq->name;
+
+		/* it only adds the request to a list of the VBD: it can't fail */
+		tapdisk_vbd_queue_request(server->vbd, part);
+	}
+}
+
 void
 tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 {
@@ -1882,12 +1966,7 @@ write_data:
 	client->write_got = 0;
 
 queue:
-	rc = tapdisk_vbd_queue_request(server->vbd, vreq);
-	if (rc) {
-		ERR("tapdisk_vbd_queue_request failed: %d", rc);
-		goto fail;
-	}
-
+	tapdisk_nbdserver_queue_request(server, container_of(vreq, td_nbdserver_req_t, vreq));
 	return;
 
 fail:
