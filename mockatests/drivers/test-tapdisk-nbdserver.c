@@ -67,3 +67,40 @@ test_nbdserver_new_protocol_handshake(void **state)
 	int err = tapdisk_nbdserver_new_protocol_handshake(&client, new_fd);
 	assert_int_equal(err, 0);
 }
+
+void
+test_nbdserver_set_info(void **state)
+{
+	td_nbdserver_t server;
+	td_disk_info_t grown;
+
+	bzero(&server, sizeof(server));
+	server.info.size = 1ULL << 21;	/* 1 GiB */
+	server.info.sector_size = 512;
+	server.info.info = 0;
+
+	bzero(&grown, sizeof(grown));
+	grown.size = (1ULL << 22) + 1;	/* 2 GiB + 1 sector */
+	grown.sector_size = 512;
+	grown.info = 0;
+
+	/* The size change is logged (syslog goes through send()) */
+	expect_any(__wrap_send, buf);
+	expect_any(__wrap_send, fd);
+	expect_any(__wrap_send, size);
+	expect_any(__wrap_send, flags);
+	will_return(__wrap_send, 0);
+
+	tapdisk_nbdserver_set_info(&server, &grown);
+
+	assert_int_equal(server.info.size, grown.size);
+	assert_int_equal(server.info.sector_size, 512);
+	assert_int_equal(server.info.info, 0);
+	/* The export size advertised to new clients is size * sector_size */
+	assert_true((uint64_t)server.info.size * server.info.sector_size ==
+		    ((2ULL << 30) + 512));
+
+	/* Setting the same info again is a no-op (nothing logged) */
+	tapdisk_nbdserver_set_info(&server, &grown);
+	assert_int_equal(server.info.size, grown.size);
+}
