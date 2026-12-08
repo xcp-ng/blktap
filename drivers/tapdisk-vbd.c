@@ -2010,11 +2010,10 @@ tapdisk_vbd_queue_request(td_vbd_t *vbd, td_vbd_request_t *vreq)
 }
 
 void
-tapdisk_vbd_kick(td_vbd_t *vbd, bool scheduler_kick)
+tapdisk_vbd_kick(td_vbd_t *vbd)
 {
 	const struct list_head *list;
 	td_vbd_request_t *vreq, *prev, *next;
-	ssize_t s;
 
 	pthread_mutex_lock(&vbd->mutex);
 	vbd->kicked++;
@@ -2049,15 +2048,17 @@ tapdisk_vbd_kick(td_vbd_t *vbd, bool scheduler_kick)
 		prev->cb(prev, prev->error, prev->token, 1);
 		vbd->returned++;
 	}
+	pthread_mutex_unlock(&vbd->mutex);
+}
 
-	if (scheduler_kick && td_flag_test(vbd->driver_flags, TD_DRIVER_THREADED)) {
-		static uint64_t token = 1;
+void
+tapdisk_vbd_wake(td_vbd_t *vbd)
+{
+	static const uint64_t token = 1;
+	ssize_t s;
 
-		if (vbd->efd < 0) {
-		    pthread_mutex_unlock(&vbd->mutex);
-		    return;
-		}
-
+	pthread_mutex_lock(&vbd->mutex);
+	if (vbd->efd >= 0) {
 		s = write(vbd->efd, &token, sizeof(uint64_t));
 		ASSERT(s == sizeof(uint64_t));
 	}
