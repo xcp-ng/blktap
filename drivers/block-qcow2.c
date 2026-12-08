@@ -727,7 +727,12 @@ signal_completion(struct qcow2_request *r)
 	DBG(TLOG_DBG, "lsec: 0x%08"PRIx64", blk: 0x%04x, "
 		"err: %d\n", r->treq.sec, r->treq.secs, r->error);
 	if (r->error == 0) {
-		tapdisk_vbd_kick(vbd, true);
+		/*
+		 * The main thread delivers the completion: see
+		 * tapdisk_vbd_kick(). Our vbd stays valid here, since closing
+		 * the image joins this thread before the VBD is freed.
+		 */
+		tapdisk_vbd_wake(vbd);
 		s->kick++;
 	}
 	free_qcow2_request(s, r);
