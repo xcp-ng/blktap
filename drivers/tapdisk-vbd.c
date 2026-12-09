@@ -880,6 +880,15 @@ tapdisk_vbd_free(td_vbd_t *vbd)
 int
 tapdisk_vbd_close(td_vbd_t *vbd)
 {
+	/*
+	 * Even on a dead or quiesced VBD, whose new and failed requests won't
+	 * be issued any more, deliver completed_requests before closing, rather
+	 * than drop them: the guest gets its responses. Do it here:
+	 * tapdisk_server_kick_responses() only runs after the VBD state checks,
+	 * by which time the VBD is gone.
+	 */
+	tapdisk_vbd_kick(vbd);
+
 	pthread_mutex_lock(&vbd->mutex);
 	/*
 	 * don't close if any requests are pending in the aio layer
