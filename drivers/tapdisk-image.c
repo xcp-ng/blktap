@@ -168,6 +168,13 @@ tapdisk_image_check_request(td_image_t *image, td_vbd_request_t *vreq)
 			goto fail;
 		}
 		break;
+	case TD_OP_FLUSH:
+		/* No sectors: see tapdisk_vbd_issue_flush(). */
+		if (vreq->iovcnt) {
+			err = -EINVAL;
+			goto fail;
+		}
+		break;
 	default:
 		err = -EOPNOTSUPP;
 		goto fail;
