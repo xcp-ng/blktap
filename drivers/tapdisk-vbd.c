@@ -73,7 +73,7 @@
 #define TD_VBD_EIO_SLEEP            1
 #define TD_VBD_WATCHDOG_TIMEOUT     10
 
-char* op_strings[TD_OPS_END] ={"read", "write", "block_status"};
+char* op_strings[TD_OPS_END] ={"read", "write", "block_status", "flush"};
 
 static void tapdisk_vbd_complete_vbd_request(td_vbd_t *, td_vbd_request_t *);
 static int  tapdisk_vbd_queue_ready(td_vbd_t *);
@@ -177,6 +177,17 @@ tapdisk_vbd_first_non_log_image(td_vbd_t *vbd)
 			return image;
 
 	return NULL;
+}
+
+/*
+ * The CBT log image sitting on top of the chain (DISK_TYPE_LOG) holds no
+ * guest data: it marks writes in its bitmap and forwards everything to the
+ * image below. That image is the one whose data must be made durable.
+ */
+td_image_t *
+tapdisk_vbd_leaf_image(td_vbd_t *vbd)
+{
+	return tapdisk_vbd_first_non_log_image(vbd);
 }
 
 static inline td_image_t *
@@ -1405,6 +1416,17 @@ FIXME_maybe_count_enospc_redirect(td_vbd_t *vbd, td_request_t treq)
 		vbd->FIXME_enospc_redirect_count += treq.secs;
 }
 
+/*
+ * What a td_request accounts for in vreq->secs_pending, which keeps the
+ * vreq pending until all its td_requests complete: its sectors, or one for
+ * a flush, which has none (see tapdisk_vbd_issue_flush()).
+ */
+static inline int
+tapdisk_vbd_treq_pending(const td_request_t *treq)
+{
+	return unlikely(treq->op == TD_OP_FLUSH) ? 1 : treq->secs;
+}
+
 static void
 __tapdisk_vbd_complete_td_request(td_vbd_t *vbd, td_vbd_request_t *vreq,
 				  td_request_t treq, int res)
@@ -1417,7 +1439,7 @@ __tapdisk_vbd_complete_td_request(td_vbd_t *vbd, td_vbd_request_t *vreq,
 	err = (res <= 0 ? res : -res);
 	pthread_mutex_lock(&vbd->mutex);
 	vbd->secs_pending  -= treq.secs;
-	vreq->secs_pending -= treq.secs;
+	vreq->secs_pending -= tapdisk_vbd_treq_pending(&treq);
 
 	if (err != -EBUSY) {
 		int write = treq.op == TD_OP_WRITE;
@@ -1690,6 +1712,33 @@ queue_mirror_req(td_vbd_t *vbd, td_request_t clone)
 	td_queue_write(vbd->secondary, clone);
 }
 
+/*
+ * A flush makes durable every write completed before it was issued. It
+ * carries no sectors and goes to the leaf image only: the images below are
+ * read-only, and the CBT log above holds no guest data. Unlike a read or a
+ * write, it is not mirrored to a secondary image.
+ */
+static void
+tapdisk_vbd_issue_flush(td_vbd_t *vbd, td_vbd_request_t *vreq,
+			td_image_t *image)
+{
+	td_request_t treq;
+
+	memset(&treq, 0, sizeof(treq));
+	treq.op      = TD_OP_FLUSH;
+	treq.image   = image;
+	treq.cb      = tapdisk_vbd_complete_td_request;
+	treq.vreq    = vreq;
+
+	pthread_mutex_lock(&vbd->mutex);
+	vreq->secs_pending += tapdisk_vbd_treq_pending(&treq);
+	pthread_mutex_unlock(&vbd->mutex);
+
+	DBG(TLOG_DBG, "%s: req %s flush\n", image->name, vreq->name);
+
+	td_queue_flush(image, treq);
+}
+
 int
 tapdisk_vbd_issue_request(td_vbd_t *vbd, td_vbd_request_t *vreq)
 {
@@ -1716,10 +1765,21 @@ tapdisk_vbd_issue_request(td_vbd_t *vbd, td_vbd_request_t *vreq)
 		goto fail;
 	}
 
+	if (unlikely(vreq->op == TD_OP_FLUSH)) {
+		image = tapdisk_vbd_leaf_image(vbd);
+		if (!image) {
+			err = -ENODEV;
+			goto fail;
+		}
+	}
+
 	err = tapdisk_image_check_request(image, vreq);
 	if (err) {
 		goto fail;
 	}
+
+	if (unlikely(vreq->op == TD_OP_FLUSH))
+		tapdisk_vbd_issue_flush(vbd, vreq, image);
 
 	for (i = 0; i < vreq->iovcnt; i++) {
 		struct td_iovec *iov = &vreq->iov[i];
@@ -1867,7 +1927,8 @@ tapdisk_vbd_count_new_request(td_vbd_request_t *vreq)
 	struct td_iovec *iov;
 	td_sector_t secs = 0;
 
-	ASSERT(vreq->iov);
+	/* A flush has no iovec (see tapdisk_vbd_issue_flush()). */
+	ASSERT(vreq->iov || !vreq->iovcnt);
 	for (iov = &vreq->iov[0]; iov < &vreq->iov[vreq->iovcnt]; iov++) {
 		secs += iov->secs;
 	}

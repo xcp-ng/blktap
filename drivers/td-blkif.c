@@ -562,6 +562,9 @@ tapdisk_xenblkif_connect(domid_t domid, int devid, const grant_ref_t * grefs,
 	td_blkif->barrier.msg = NULL;
 	td_blkif->barrier.io_done = false;
 	td_blkif->barrier.io_err = 0;
+	td_blkif->barrier.flush_issued = false;
+	td_blkif->barrier.flush_done = false;
+	td_blkif->barrier.flush_err = 0;
     td_blkif->chkrng_pending = false;
     pthread_mutex_init(&td_blkif->mutex_chkrng, NULL);
 
