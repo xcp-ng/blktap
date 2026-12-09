@@ -62,6 +62,9 @@
 
 #define MAX_OPTIONS 32
 
+/* payload of an option: the strings of the protocol are 4096 bytes at most */
+#define MAX_OPTION_LEN (64 * 1024)
+
 #define MAX_NBD_EXPORT_NAME_LEN 256
 
 #define MEGABYTES 1024 * 1024
@@ -69,7 +72,6 @@
 #define MAX_LISTEN_BACKLOG 10
 
 #define NBD_SERVER_NUM_REQS 8
-#define MAX_REQUEST_SIZE (64 * MEGABYTES)
 
 /*
  * The requests must be sector-aligned: see tapdisk_nbdserver_clientcb().
@@ -1429,8 +1431,8 @@ tapdisk_nbdserver_handshake(td_nbdserver_client_t *client)
 				goto fail;
 			}
 			opt_len = be32toh(client->hs_hdr.opt.optlen);
-			if (opt_len > MAX_REQUEST_SIZE) {
-				ERR ("NBD optlen to big (%" PRIu32 ")", opt_len);
+			if (opt_len > MAX_OPTION_LEN) {
+				ERR("NBD option length too big (%" PRIu32 ")", opt_len);
 				goto fail;
 			}
 			if (opt_len && !(client->hs_payload = malloc(opt_len))) {
