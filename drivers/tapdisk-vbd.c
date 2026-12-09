@@ -1991,41 +1991,64 @@ tapdisk_vbd_queue_request(td_vbd_t *vbd, td_vbd_request_t *vreq)
 void
 tapdisk_vbd_kick(td_vbd_t *vbd)
 {
-	const struct list_head *list;
+	struct list_head batch;
 	td_vbd_request_t *vreq, *prev, *next;
+	uint64_t returned;
 
 	pthread_mutex_lock(&vbd->mutex);
 	vbd->kicked++;
 
-	list = &vbd->completed_requests;
-	while (!list_empty(list)) {
+	/*
+	 * Deliver the completed requests without holding vbd->mutex. Delivering
+	 * runs the request callbacks, which for xenblkif copy read data into the
+	 * guest and notify it: that is the bulk of a kick. A driver thread (see
+	 * TD_DRIVER_THREADED) needs vbd->mutex to complete each of its requests,
+	 * and would otherwise stall for the whole batch instead of doing I/O.
+	 *
+	 * Take the whole list off the VBD, deliver it unlocked, and loop for the
+	 * requests completed meanwhile. This is safe because only the main
+	 * thread delivers, and everything else that looks at completed_requests
+	 * outside of a driver thread (close, stats) runs on the main thread too.
+	 */
+	while (!list_empty(&vbd->completed_requests)) {
+		INIT_LIST_HEAD(&batch);
+		list_splice(&vbd->completed_requests, &batch);
+		INIT_LIST_HEAD(&vbd->completed_requests);
+		pthread_mutex_unlock(&vbd->mutex);
 
-		/*
-		 * Take one request off the completed requests list, and then look for
-		 * other requests in the same list that have the same token and
-		 * complete them. This way we complete requests against the same token
-		 * in one go before we proceed to completing requests with other
-		 * tokens. The token is usually used to point back to some other
-		 * structure, e.g. a blktap or a tapdisk3 connexion. Once all requests
-		 * with a specific token have been completed, proceed to the next one
-		 * until the list is empty.
-		 */
-		prev = list_entry(list->next, td_vbd_request_t, next);
-		list_del(&prev->next);
+		returned = 0;
+		while (!list_empty(&batch)) {
 
-		tapdisk_vbd_for_each_request(vreq, next, list) {
-			if (vreq->token == prev->token) {
+			/*
+			 * Take one request off the batch, and then look for other
+			 * requests in the batch that have the same token and complete
+			 * them. This way we complete requests against the same token in
+			 * one go before we proceed to completing requests with other
+			 * tokens. The token is usually used to point back to some other
+			 * structure, e.g. a blktap or a tapdisk3 connexion. Once all
+			 * requests with a specific token have been completed, proceed to
+			 * the next one until the batch is empty.
+			 */
+			prev = list_entry(batch.next, td_vbd_request_t, next);
+			list_del(&prev->next);
 
-				prev->cb(prev, prev->error, prev->token, 0);
-				vbd->returned++;
+			tapdisk_vbd_for_each_request(vreq, next, &batch) {
+				if (vreq->token == prev->token) {
 
-				list_del(&vreq->next);
-				prev = vreq;
+					prev->cb(prev, prev->error, prev->token, 0);
+					returned++;
+
+					list_del(&vreq->next);
+					prev = vreq;
+				}
 			}
+
+			prev->cb(prev, prev->error, prev->token, 1);
+			returned++;
 		}
 
-		prev->cb(prev, prev->error, prev->token, 1);
-		vbd->returned++;
+		pthread_mutex_lock(&vbd->mutex);
+		vbd->returned += returned;
 	}
 	pthread_mutex_unlock(&vbd->mutex);
 }
