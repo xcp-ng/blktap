@@ -49,6 +49,8 @@ int td_cancel_commit_job(td_image_t *, bool);
 void td_queue_write(td_image_t *, td_request_t);
 void td_queue_read(td_image_t *, td_request_t);
 void td_queue_block_status(td_image_t*, td_request_t*);
+bool td_image_supports_flush(td_image_t *);
+void td_queue_flush(td_image_t *, td_request_t);
 void td_forward_request(td_request_t);
 void td_complete_request(td_request_t, int);
 

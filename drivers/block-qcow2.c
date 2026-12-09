@@ -98,6 +98,7 @@
 enum qcow2_ops {
 	QCOW2_OP_READ,
 	QCOW2_OP_WRITE,
+	QCOW2_OP_FLUSH,
 	QCOW2_OP_COMMIT,
 	QCOW2_OP_QUERY,
 	QCOW2_OP_CANCEL_COMMIT,
@@ -206,6 +207,7 @@ static inline void signal_completion(struct qcow2_request *r);
 static inline void free_qcow2_request(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_aio_read(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_aio_write(struct qcow2_state *s, struct qcow2_request *req);
+static inline void do_aio_flush(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_commit(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_query_commit_job(struct qcow2_state *s, struct qcow2_request *req);
 static inline void do_cancel_commit_job(struct qcow2_state *s, struct qcow2_request *req);
@@ -272,6 +274,9 @@ static void qcow2_handle_requests(struct qcow2_state *s)
 			case QCOW2_OP_WRITE:
 				do_aio_write(s, req);
 				break;
+			case QCOW2_OP_FLUSH:
+				do_aio_flush(s, req);
+				break;
 			case QCOW2_OP_COMMIT:
 				do_commit(s, req);
 				break;
@@ -320,6 +325,7 @@ qcow2_fail_queued_requests(struct qcow2_state *s)
 		case QCOW2_OP_READ:
 		case QCOW2_OP_WRITE:
 		case QCOW2_OP_BLOCK_STATUS:
+		case QCOW2_OP_FLUSH:
 			/* Retried by the VBD once the image is reopened. */
 			req->error = -EBUSY;
 			signal_completion(req);
@@ -928,12 +934,38 @@ static void qcow2_complete(void *opaque, int ret)
 #endif
 			break;
 
+		case QCOW2_OP_FLUSH:
+			DBG(TLOG_DBG, "%s: flush complete, err: %d\n",
+				req->treq.image->name, req->error);
+			signal_completion(req);
+			break;
+
 		default:
 			ERR(s, req->error, "%s: unknown op: %u",
 				req->treq.image->name, req->op);
 			ASSERT(0 && req->op);
 			break;
 	}
+}
+
+/*
+ * blk_aio_flush() runs bdrv_co_flush() on the qcow2 BlockDriverState:
+ * qcow2_co_flush_to_os() writes the dirty L2/refcount caches, then the
+ * backing file is flushed to stable storage.
+ */
+static inline void
+do_aio_flush(struct qcow2_state *s, struct qcow2_request *req)
+{
+	BlockBackend *blk = s->conf.blk;
+
+	req->aio_inflight++;
+#if DEBUGGING != 0
+	gettimeofday(&req->submit_tv, NULL);
+#endif
+	req->aiocb = blk_aio_flush(blk, qcow2_complete, req);
+
+	s->queued++;
+	TRACE(s);
 }
 
 static inline void
@@ -1138,6 +1170,19 @@ do_block_status(struct qcow2_state *s, struct qcow2_request *req)
 	blk_inc_in_flight(blk);
 	co = qemu_coroutine_create(qcow2_block_status_co, req);
 	aio_co_enter(qemu_get_current_aio_context(), co);
+}
+
+/*
+ * A flush comes from the VBD as a request of its own (TD_OP_FLUSH), so it
+ * takes the same path as a read or a write: from the request pool, and
+ * completed through signal_completion(). On -EBUSY, the VBD retries it.
+ */
+static void
+qcow2_queue_flush(td_driver_t *driver, td_request_t treq)
+{
+	DBG(TLOG_DBG, "%s: flush\n", treq.image->name);
+
+	qcow2_queue(driver, &treq, QCOW2_OP_FLUSH);
 }
 
 int
@@ -1466,6 +1511,7 @@ struct tap_disk tapdisk_qcow = {
 	.td_queue_read      = qcow2_queue_read,
 	.td_queue_block_status = qcow2_queue_block_status,
 	.td_queue_write     = qcow2_queue_write,
+	.td_queue_flush     = qcow2_queue_flush,
 	.td_get_parent_id   = qcow2_get_parent_id,
 	.td_validate_parent = qcow2_validate_parent,
 	.td_commit          = qcow2_commit,

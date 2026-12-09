@@ -193,6 +193,26 @@ struct td_xenblkif {
 		 * I/O error code for the write I/O part of a barrier request (if any).
 		 */
 		int io_err;
+
+		/**
+		 * A barrier must not be acknowledged until every preceding write,
+		 * and the barrier's own write (if any), is on stable storage. Once
+		 * all of them have completed we issue one flush to the leaf image
+		 * and only acknowledge the barrier when that flush completes.
+		 * flush_err is the error reported for the flush: none if it
+		 * failed with an error that may be transient (see
+		 * tapdisk_xenblkif_barrier_flush_cb()).
+		 */
+		bool flush_issued;
+		bool flush_done;
+		int flush_err;
+
+		/**
+		 * The flush, queued to the VBD like any request (see
+		 * tapdisk_xenblkif_barrier_flush()). A ring has at most one
+		 * barrier pending, hence one flush.
+		 */
+		td_vbd_request_t flush_vreq;
 	} barrier;
 
 	event_id_t chkrng_event;
