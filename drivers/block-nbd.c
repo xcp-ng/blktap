@@ -339,6 +339,7 @@ tdnbd_writer_cb(event_id_t eb, char mode, void *data)
 		case TAPDISK_NBD_CMD_WRITE:
 			if (tdnbd_write_some(prv->socket, &pos->body) > 0)
 				return;
+			list_move(&pos->queue, &prv->sent_reqs);
 			break;
 		case TAPDISK_NBD_CMD_DISC:
 			INFO("sent close request");
