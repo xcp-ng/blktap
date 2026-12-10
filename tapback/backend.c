@@ -259,6 +259,19 @@ tapback_backend_create_device(backend_t *backend,
         goto out;
     }
 
+    /*
+     * Tell the toolstack that this tapback handles online-resize: a slave
+     * tapback keeps its binary after a blktap upgrade.
+     */
+    err = tapback_device_printf(device, XBT_NULL, FEATURE_ONLINE_RESIZE_KEY,
+                                false, "%d", 1);
+    if (unlikely(err)) {
+        /* Not fatal: without the key, the toolstack refuses a live resize */
+        WARN(device, "failed to write %s: %s\n", FEATURE_ONLINE_RESIZE_KEY,
+             strerror(-err));
+        err = 0;
+    }
+
 out:
     if (err) {
         WARN(NULL, "%s: error creating device: %s\n", name, strerror(-err));

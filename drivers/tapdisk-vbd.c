@@ -1934,6 +1934,15 @@ tapdisk_vbd_stats(td_vbd_t *vbd, td_stats_t *st)
 			"read_caching",
 			"s",  read_caching ? "true": "false");
 
+	/*
+	 * Live VDI resize: this tapdisk accepts a bigger image on resume. A
+	 * running tapdisk keeps its binary after a blktap upgrade, so the
+	 * toolstack asks the process itself.
+	 */
+	tapdisk_stats_field(st, "features", "[");
+	tapdisk_stats_val(st, "s", "online-resize");
+	tapdisk_stats_leave(st, ']');
+
 	tapdisk_stats_leave(st, '}');
 }
 

@@ -33,6 +33,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "test-suites.h"
 #include "tapdisk.h"
@@ -41,6 +42,7 @@
 #include "tapdisk-image.h"
 #include "tapdisk-interface.h"
 #include "tapdisk-nbdserver.h"
+#include "tapdisk-stats.h"
 
 void
 test_vbd_linked_list(void **state)
@@ -154,4 +156,29 @@ test_vbd_complete_block_status_request(void **stat)
 
 	tapdisk_image_close(image);
 	free_extents(extents);
+}
+
+void
+test_vbd_stats_features(void **state)
+{
+	td_vbd_t *vbd;
+	td_stats_t st;
+	char *buf;
+
+	vbd = tapdisk_vbd_create(0);
+	assert_non_null(vbd);
+	vbd->name = "test";
+
+	buf = malloc(64);
+	assert_non_null(buf);
+	tapdisk_stats_init(&st, buf, 64);
+
+	tapdisk_vbd_stats(vbd, &st);
+
+	/* The toolstack checks it before a live resize */
+	assert_int_equal(st.err, 0);
+	assert_non_null(strstr(st.buf, "\"features\": [ \"online-resize\" ]"));
+
+	free(st.buf);
+	free(vbd);
 }
