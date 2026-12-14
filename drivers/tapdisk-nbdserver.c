@@ -1195,6 +1195,43 @@ tapdisk_nbdserver_close_client(td_nbdserver_client_t *client)
 	pthread_mutex_unlock(&server->mutex);
 }
 
+static void tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd, int conn_fd,
+					   nbd_protocol_style_t style);
+
+/*
+ * Ends the session of a client after NBD_CMD_DISC, once its replies are sent.
+ *
+ * Only the connections without handshake are closed: their client, xapi-nbd for
+ * the backups, waits for it. The other clients start a new session on the same
+ * connection, with the same protocol. It is often a stunnel connection passed
+ * by xapi, which we don't want to end: a tapdisk mirroring a VBD sends
+ * NBD_CMD_DISC when the VBD is paused, then negotiates again on the same
+ * connection at the unpause. Old tapdisks do this too, and they are the sources
+ * of the migrations of a rolling pool upgrade.
+ */
+static void
+tapdisk_nbdserver_end_session(td_nbdserver_client_t *client)
+{
+	td_nbdserver_t *server = client->server;
+	nbd_protocol_style_t style = client->style;
+	int fd = client->client_fd;
+
+	if (style == TAPDISK_NBD_PROTOCOL_NEW_NOHK) {
+		INFO("Replies sent after NBD_CMD_DISC, closing connection");
+		tapdisk_nbdserver_close_client(client);
+		return;
+	}
+
+	/* free the client but keep its connection for the new session */
+	INFO("Replies sent after NBD_CMD_DISC, starting a new session");
+	client->client_fd = -1;
+	pthread_mutex_lock(&server->mutex);
+	tapdisk_nbdserver_free_client(client);
+	pthread_mutex_unlock(&server->mutex);
+
+	tapdisk_nbdserver_newclient_fd(server, fd, -1, style);
+}
+
 /*
  * Sends the queued replies without blocking: a client not reading its replies
  * must not block tapdisk. What can't be sent now is sent when the socket becomes
@@ -1283,8 +1320,7 @@ wait:
 	if (client->conn_state == NBD_CONN_STATE_DISCONNECTED &&
 	    !tapdisk_nbdserver_tx_pending(client) &&
 	    !tapdisk_nbdserver_reqs_pending(client)) {
-		INFO("Replies sent after NBD_CMD_DISC, closing connection");
-		tapdisk_nbdserver_close_client(client);
+		tapdisk_nbdserver_end_session(client);
 		return -1;
 	}
 
@@ -1696,6 +1732,7 @@ tapdisk_nbdserver_newclient_fd(td_nbdserver_t *server, int new_fd, int conn_fd,
 	INFO("Got an allocated client at %p", client);
 	client->client_fd = new_fd;
 	client->handoff_fd = conn_fd;
+	client->style = style;
 
 	switch (style) {
 	case TAPDISK_NBD_PROTOCOL_OLD:
@@ -2005,8 +2042,8 @@ tapdisk_nbdserver_clientcb(event_id_t id, char mode, void *data)
 		/* the payload often comes with the header: try to read it now */
 		goto write_data;
 	case TAPDISK_NBD_CMD_DISC:
-		/* postpone the close after the flush of the pending replies */
-		INFO("NBD_CMD_DISC: closing the connection once the replies are sent");
+		/* postpone the end of the session after the flush of the pending replies */
+		INFO("NBD_CMD_DISC: ending the session once the replies are sent");
 		client->conn_state = NBD_CONN_STATE_DISCONNECTED;
 		tapdisk_server_mask_event(client->client_event_id, 1);
 		tapdisk_nbdserver_tx_flush(client);

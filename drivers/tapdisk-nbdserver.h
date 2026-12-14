@@ -186,6 +186,9 @@ struct td_nbdserver_client {
 	 */
 	int                     handoff_fd;
 
+	/* protocol of the connection: the unix socket speaks newstyle on any server */
+	nbd_protocol_style_t    style;
+
 	/**
 	 * Connection tracking
 	 */
