@@ -109,6 +109,8 @@ int pretty_time(char *buf, unsigned char buf_len);
 #define PHYS_DEV_KEY		"physical-device"
 #define PHYS_DEV_PATH_KEY	"physical-device-path"
 #define HOTPLUG_STATUS_KEY	"hotplug-status"
+#define ONLINE_RESIZE_KEY	"online-resize"
+#define FEATURE_ONLINE_RESIZE_KEY	"feature-online-resize"
 #define MODE_KEY		"mode"
 #define POLLING_DURATION	"polling-duration"
 #define POLLING_IDLE_THRESHOLD	"polling-idle-threshold"
